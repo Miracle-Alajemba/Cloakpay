@@ -26,9 +26,13 @@ dist-ssr
 # Local server database, wallet data, secrets, and agent runtime data
 server/data/
 *.dat
+*.wallet
+cp_merchant_watch*/
+.zingo-cli/
+.cloakpay-data/
+wallet-backup*
 .env
 .env.*
 !.env.example
 .agents/
 skills-lock.json
-

@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { getPreset } from './presets.mjs';
+import { resolveNetwork } from './scanner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,9 +17,16 @@ if (!fs.existsSync(DATA_DIR)) {
 
 class Store {
   constructor() {
+    this.isDurable = false;
     this.sessions = new Map();
     this.consumedTxids = new Map();
     this.load();
+  }
+
+  async init() {}
+
+  async healthCheck() {
+    return { ok: true, durable: false };
   }
 
   load() {
@@ -53,32 +61,43 @@ class Store {
     fs.renameSync(tmpPath, STORE_PATH);
   }
 
-  createSession({ presetId, merchantAddress }) {
+  createSession({ presetId, merchantAddress, network, route = null, method = null, requestHash = null }) {
     // Look up canonical server-side preset. Client-provided lockedContent is strictly rejected/ignored.
     const preset = getPreset(presetId);
 
     // Generate at least 128 bits of cryptographic randomness (16 bytes = 128 bits)
     const randomEntropy = crypto.randomBytes(16).toString('hex');
+    const activeNetwork = resolveNetwork(network);
     const sessionId = `sess_${randomEntropy}`;
-    const memo = `cp_testnet_${randomEntropy}`;
+    const memo = `cp_${activeNetwork}_${randomEntropy}`;
     const now = Date.now();
     const expiresAt = now + 15 * 60 * 1000; // 15-minute expiry
 
     const session = {
       id: sessionId,
       sessionId,
+      network: activeNetwork,
       memo,
-      amountZatoshis: 100000, // Exactly 100,000 zatoshis (0.001 TAZ)
+      amountZatoshis: 100000, // Exactly 100,000 zatoshis (0.001 ZEC/TAZ)
       amountZEC: '0.001',
       merchantAddress,
+      route,
+      method,
+      requestHash,
       presetId: preset.id,
       lockedContent: preset.lockedText,
       createdAt: now,
       expiresAt,
+      paymentStatus: 'unpaid',
+      executionState: 'unpaid',
+      executionLeaseExpiresAt: null,
+      executionLeaseToken: null,
       consumed: false,
       consumedTxid: null,
       consumedAt: null,
       paymentDetails: null,
+      cachedResult: null,
+      lastError: null,
     };
 
     this.sessions.set(sessionId, session);
@@ -118,6 +137,10 @@ class Store {
 
     // Atomically mark session and txid as consumed
     session.consumed = true;
+    session.paymentStatus = 'confirmed';
+    if (!session.executionState || session.executionState === 'unpaid') {
+      session.executionState = 'confirmed';
+    }
     session.consumedTxid = txid;
     session.consumedAt = Date.now();
     session.paymentDetails = paymentDetails;
@@ -128,6 +151,64 @@ class Store {
       amountZatoshis: paymentDetails.amountZatoshis,
     });
 
+    this.save();
+    return session;
+  }
+
+  confirmSessionPayment({ sessionId, txid, paymentDetails }) {
+    return this.consumeSession(sessionId, txid, paymentDetails);
+  }
+
+  beginExecution(sessionId, { leaseMs = 60000, now = Date.now() } = {}) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { acquired: false, session: null };
+    if (session.paymentStatus !== 'confirmed' && !session.consumed) {
+      return { acquired: false, session };
+    }
+    if (session.executionState === 'completed') {
+      return { acquired: false, session };
+    }
+    const leaseExpired =
+      session.executionState === 'executing' &&
+      Number.isInteger(session.executionLeaseExpiresAt) &&
+      session.executionLeaseExpiresAt <= now;
+
+    if (session.executionState === 'executing' && !leaseExpired) {
+      return { acquired: false, session };
+    }
+
+    const leaseToken = `lease_${crypto.randomBytes(16).toString('hex')}`;
+    session.executionState = 'executing';
+    session.executionLeaseToken = leaseToken;
+    session.executionLeaseExpiresAt = now + leaseMs;
+    this.save();
+    return { acquired: true, leaseToken, session };
+  }
+
+  completeSessionExecution({ sessionId, leaseToken = null, cachedResult = null }) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('SESSION_NOT_FOUND');
+    if (leaseToken && session.executionLeaseToken !== leaseToken) {
+      throw new Error('STALE_EXECUTION_LEASE');
+    }
+    session.executionState = 'completed';
+    session.executionLeaseToken = null;
+    session.executionLeaseExpiresAt = null;
+    session.cachedResult = cachedResult;
+    this.save();
+    return session;
+  }
+
+  failSessionExecution({ sessionId, leaseToken = null, lastError = null }) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    if (leaseToken && session.executionLeaseToken !== leaseToken) {
+      throw new Error('STALE_EXECUTION_LEASE');
+    }
+    session.executionState = 'failed';
+    session.executionLeaseToken = null;
+    session.executionLeaseExpiresAt = null;
+    session.lastError = lastError;
     this.save();
     return session;
   }

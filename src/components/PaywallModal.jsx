@@ -20,13 +20,15 @@ import {
 import confetti from 'canvas-confetti';
 import { encodeZip321Memo, buildZip321Uri } from '../utils/zip321';
 
-export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessionId: initialSessionId, queryPrompt }) {
+export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessionId: initialSessionId, queryPrompt, backendHealth = {} }) {
   const modalBackdropRef = useRef(null);
   const modalBoxRef = useRef(null);
 
   // Active payment mode: 'testnet' (live public Zcash Testnet) or 'simulator' (fallback demo)
   const [paymentMode, setPaymentMode] = useState('testnet');
   const [serverOnline, setServerOnline] = useState(false);
+  const scannerConnected = Boolean(serverOnline && backendHealth?.scannerReady);
+  const requiredConfirmations = Number.isInteger(backendHealth?.minConfirmations) ? backendHealth.minConfirmations : 1;
   const [liveSession, setLiveSession] = useState(null);
   const [liveConfirmations, setLiveConfirmations] = useState(0);
   const [liveTxid, setLiveTxid] = useState(null);
@@ -316,8 +318,16 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
               <span className="text-emerald-300 font-normal">|</span>
               <span className="text-emerald-800 font-normal">TAZ has no real-world value</span>
             </span>
-            <span className="text-emerald-800 text-[10px] font-semibold bg-emerald-100 px-2 py-0.5 rounded border border-emerald-200 font-mono hidden sm:inline-block">
-              {serverOnline ? 'LIVE SCANNER CONNECTED · 1 CONFIRM' : 'SCANNER READY'}
+            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded border font-mono hidden sm:inline-block ${
+              scannerConnected
+                ? 'text-emerald-800 bg-emerald-100 border-emerald-200'
+                : 'text-amber-900 bg-amber-100 border-amber-200'
+            }`}>
+              {scannerConnected
+                ? `LIVE SCANNER CONNECTED · ${requiredConfirmations} CONFIRM`
+                : serverOnline
+                  ? 'BACKEND ONLINE · SCANNER NOT READY'
+                  : 'SCANNER NOT CONNECTED'}
             </span>
           </div>
         ) : (
@@ -705,13 +715,19 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
             ) : (
               <div className="py-1.5 px-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs font-mono text-slate-700 flex items-center justify-between">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Server className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <Server className={`w-3.5 h-3.5 shrink-0 ${scannerConnected ? 'text-emerald-600' : 'text-amber-600'}`} />
                   <span className="text-[11px] text-slate-700 truncate">
-                    Watch-only scanner active · 1 confirm required
+                    {scannerConnected
+                      ? `Watch-only scanner active · ${requiredConfirmations} confirm required`
+                      : 'Scanner not ready — live Zingo CLI disabled; awaiting sidecar'}
                   </span>
                 </div>
-                <span className="text-[10px] text-emerald-800 font-semibold bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-200 shrink-0 font-mono">
-                  Orchard Shielded
+                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 font-mono ${
+                  scannerConnected
+                    ? 'text-emerald-800 bg-emerald-100 border-emerald-200'
+                    : 'text-amber-900 bg-amber-100 border-amber-200'
+                }`}>
+                  {scannerConnected ? 'Orchard Shielded' : 'Not Ready'}
                 </span>
               </div>
             )}

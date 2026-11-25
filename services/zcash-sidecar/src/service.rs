@@ -1,0 +1,729 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use pepper_sync::sync::ScanPriority;
+use pepper_sync::wallet::SyncMode;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, watch};
+use tokio::task::JoinHandle;
+use zingolib::config::ChainType;
+use zingolib::lightclient::LightClient;
+use zingolib::wallet::LightWallet;
+
+use crate::error::{SidecarError, sanitize_error_message};
+use crate::lock::WalletDirLock;
+use crate::secrets::{MAX_ZEC_ZATOSHIS, SidecarServiceConfig, validate_bind_addr};
+use crate::wallet::{
+    MatchedInvoiceTransfer, VerifiedMerchantTarget, assert_watch_only_invariants,
+    continuous_watch_wallet_settings, expected_lightd_chain_name, match_invoice_transfer,
+    network_label, open_watch_only_wallet_for_chain, parse_ufvk_for_chain, shutdown_sidecar,
+    validate_indexer_transport, verify_merchant_address,
+};
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeHealthState {
+    initial_sync_completed: bool,
+    last_synced_at: Option<DateTime<Utc>>,
+    sync_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub ready: bool,
+    pub network: String,
+    pub merchant_address: String,
+    pub watch_only: bool,
+    pub current_height: u32,
+    pub last_synced_at: Option<String>,
+    pub sync_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifyTransferRequest {
+    pub expected_memo: String,
+    pub expected_zatoshis: u64,
+    pub network: String,
+    pub merchant_address: String,
+    #[serde(default)]
+    pub min_confirmations: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTransferResponse {
+    pub network: String,
+    pub merchant_address: String,
+    pub watch_only: bool,
+    pub sync_error: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_zatoshis: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pools: Option<Vec<String>>,
+    pub block_height: Option<u32>,
+    pub block_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<u32>,
+}
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct ServiceApiError {
+    pub status: http::StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+use thiserror::Error;
+
+impl ServiceApiError {
+    fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: http::StatusCode::BAD_REQUEST,
+            code,
+            message: msg.into(),
+        }
+    }
+
+    fn unavailable(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message: msg.into(),
+        }
+    }
+}
+
+/// Supervised watch-only Zcash scanner service managing a single locked wallet writer.
+pub struct SidecarService {
+    config: SidecarServiceConfig,
+    target: VerifiedMerchantTarget,
+    wallet: Arc<RwLock<LightWallet>>,
+    client: Arc<Mutex<Option<LightClient>>>,
+    wallet_lock: Mutex<Option<WalletDirLock>>,
+    health: Arc<RwLock<RuntimeHealthState>>,
+    stop_tx: watch::Sender<bool>,
+    supervisor_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SidecarService {
+    /// Starts a strictly Mainnet sidecar service from `config`.
+    pub async fn start_mainnet(config: SidecarServiceConfig) -> Result<Arc<Self>, SidecarError> {
+        if !config.enforce_mainnet || config.chain_type != ChainType::Mainnet {
+            return Err(SidecarError::MainnetRequired(config.chain_type));
+        }
+        Self::start_with_config(config).await
+    }
+
+    /// Starts the sidecar service, binding wallet lock, UFVK derivation proof, indexer chain
+    /// check, continuous sync loop, background save task, and health supervisor.
+    pub async fn start_with_config(
+        config: SidecarServiceConfig,
+    ) -> Result<Arc<Self>, SidecarError> {
+        if config.enforce_mainnet && config.chain_type != ChainType::Mainnet {
+            return Err(SidecarError::MainnetRequired(config.chain_type));
+        }
+        if config.default_min_confirmations == 0 {
+            return Err(SidecarError::InvalidMinConfirmations);
+        }
+        validate_bind_addr(
+            &config.bind_addr,
+            config.enforce_mainnet,
+            config.allow_insecure_remote_http,
+        )?;
+        validate_indexer_transport(&config.indexer_uri)?;
+
+        let parsed_ufvk = parse_ufvk_for_chain(config.chain_type, &config.ufvk)?;
+        let target =
+            verify_merchant_address(config.chain_type, &parsed_ufvk, &config.merchant_address)?;
+
+        let lock = WalletDirLock::acquire(&config.wallet_dir)?;
+
+        let wallet_settings = continuous_watch_wallet_settings(config.default_min_confirmations);
+        let mut client = open_watch_only_wallet_for_chain(
+            config.chain_type,
+            &config.wallet_dir,
+            Some(config.indexer_uri.clone()),
+            config.birthday,
+            &config.ufvk,
+            wallet_settings,
+            false,
+            config.enforce_mainnet,
+        )
+        .await?;
+
+        // Startup indexer chain verification before syncing.
+        let expected_chain = expected_lightd_chain_name(config.chain_type);
+        let server_info = tokio::time::timeout(config.request_timeout, client.info())
+            .await
+            .map_err(|_| {
+                SidecarError::InvalidConfig(
+                    "timed out querying indexer GetLightdInfo at startup".to_string(),
+                )
+            })??;
+        if server_info.chain_name != expected_chain {
+            return Err(SidecarError::IndexerChainMismatch {
+                expected: expected_chain.to_string(),
+                found: server_info.chain_name,
+            });
+        }
+
+        assert_watch_only_invariants(&client, config.enforce_mainnet, Some(&parsed_ufvk)).await?;
+
+        client.save_task().await;
+        client.sync().await?;
+        let sync_rx = client.subscribe_sync_status();
+        let wallet = client.wallet().clone();
+
+        let health = Arc::new(RwLock::new(RuntimeHealthState::default()));
+        let client_arc = Arc::new(Mutex::new(Some(client)));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let service = Arc::new(Self {
+            config: config.clone(),
+            target,
+            wallet: wallet.clone(),
+            client: client_arc.clone(),
+            wallet_lock: Mutex::new(Some(lock)),
+            health: health.clone(),
+            stop_tx,
+            supervisor_handle: Mutex::new(None),
+        });
+
+        let handle = tokio::spawn(run_supervisor(
+            config, wallet, client_arc, health, sync_rx, stop_rx,
+        ));
+        *service.supervisor_handle.lock().await = Some(handle);
+
+        Ok(service)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &SidecarServiceConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &VerifiedMerchantTarget {
+        &self.target
+    }
+
+    /// Evaluates current health snapshot using live wallet state + runtime sync freshness.
+    pub async fn health_snapshot(&self) -> HealthResponse {
+        let (watch_only, current_height) = {
+            let guard = self.wallet.read().await;
+            let watch_only = !guard.unified_key_store.is_empty()
+                && guard
+                    .unified_key_store
+                    .values()
+                    .all(|k| !k.is_spending_key());
+            let current_height = guard
+                .sync_state
+                .last_known_chain_height()
+                .map(u32::from)
+                .unwrap_or(0);
+            (watch_only, current_height)
+        };
+
+        let rt = self.health.read().await.clone();
+        let now = Utc::now();
+        let fresh = rt.last_synced_at.is_some_and(|ts| {
+            now.signed_duration_since(ts)
+                .to_std()
+                .is_ok_and(|age| age <= self.config.max_sync_age)
+        });
+
+        let ready = rt.initial_sync_completed
+            && rt.sync_error.is_none()
+            && watch_only
+            && current_height > 0
+            && fresh;
+
+        HealthResponse {
+            ok: ready,
+            ready,
+            network: network_label(self.config.chain_type).to_string(),
+            merchant_address: self.target.encoded_address.clone(),
+            watch_only,
+            current_height,
+            last_synced_at: rt
+                .last_synced_at
+                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            sync_error: rt.sync_error,
+        }
+    }
+
+    /// Verifies a transfer against the synced watch-only wallet and enforces the exact
+    /// CloakPay `/v1/verify-transfer` contract.
+    pub async fn verify_transfer(
+        &self,
+        req: VerifyTransferRequest,
+    ) -> Result<VerifyTransferResponse, ServiceApiError> {
+        let expected_network = network_label(self.config.chain_type);
+        if req.network.trim().to_ascii_lowercase() != expected_network {
+            return Err(ServiceApiError::bad_request(
+                "network_mismatch",
+                format!(
+                    "Requested network \"{}\" does not match sidecar network \"{expected_network}\".",
+                    req.network
+                ),
+            ));
+        }
+
+        if req.merchant_address.trim() != self.target.encoded_address {
+            return Err(ServiceApiError::bad_request(
+                "address_mismatch",
+                "Requested merchantAddress does not match configured sidecar merchantAddress.",
+            ));
+        }
+
+        if req.expected_memo.is_empty() {
+            return Err(ServiceApiError::bad_request(
+                "invalid_memo",
+                "expectedMemo must be a non-empty string.",
+            ));
+        }
+
+        if req.expected_zatoshis == 0 || req.expected_zatoshis > MAX_ZEC_ZATOSHIS {
+            return Err(ServiceApiError::bad_request(
+                "invalid_amount",
+                "expectedZatoshis must be a positive integer within valid ZEC bounds.",
+            ));
+        }
+
+        let min_confirmations = req
+            .min_confirmations
+            .unwrap_or(self.config.default_min_confirmations);
+        if min_confirmations == 0 {
+            return Err(ServiceApiError::bad_request(
+                "invalid_confirmations",
+                "minConfirmations must be at least 1.",
+            ));
+        }
+
+        let health = self.health_snapshot().await;
+        if !health.ready {
+            let reason = health
+                .sync_error
+                .unwrap_or_else(|| "scanner initial sync or freshness check not ready".to_string());
+            return Err(ServiceApiError::unavailable("scanner_not_ready", reason));
+        }
+
+        let wallet_guard = self.wallet.read().await;
+        if wallet_guard
+            .unified_key_store
+            .values()
+            .any(|k| k.is_spending_key())
+        {
+            return Err(ServiceApiError::unavailable(
+                "not_watch_only",
+                "Wallet violated watch-only invariant.",
+            ));
+        }
+
+        let matched = match_invoice_transfer(
+            &wallet_guard,
+            &self.target,
+            &req.expected_memo,
+            req.expected_zatoshis,
+            min_confirmations,
+        )
+        .map_err(|err| {
+            ServiceApiError::unavailable(
+                "verification_unavailable",
+                sanitize_error_message(
+                    &err.to_string(),
+                    &[self.config.ufvk.expose(), self.config.bearer_token.expose()],
+                ),
+            )
+        })?;
+
+        let response = match matched {
+            MatchedInvoiceTransfer::NotFound => VerifyTransferResponse {
+                network: expected_network.to_string(),
+                merchant_address: self.target.encoded_address.clone(),
+                watch_only: true,
+                sync_error: None,
+                status: "not_found".to_string(),
+                txid: None,
+                memo: None,
+                amount_zatoshis: None,
+                pools: None,
+                block_height: None,
+                block_hash: None,
+                current_height: Some(health.current_height),
+                confirmations: None,
+            },
+            MatchedInvoiceTransfer::Mempool {
+                txid,
+                amount_zatoshis,
+                memo,
+                pools,
+                current_height,
+            } => VerifyTransferResponse {
+                network: expected_network.to_string(),
+                merchant_address: self.target.encoded_address.clone(),
+                watch_only: true,
+                sync_error: None,
+                status: "mempool".to_string(),
+                txid: Some(txid),
+                memo: Some(memo),
+                amount_zatoshis: Some(amount_zatoshis),
+                pools: Some(
+                    pools
+                        .into_iter()
+                        .map(|p| p.as_protocol_str().to_string())
+                        .collect(),
+                ),
+                block_height: None,
+                block_hash: None,
+                current_height: Some(current_height),
+                confirmations: Some(0),
+            },
+            MatchedInvoiceTransfer::Confirming {
+                txid,
+                amount_zatoshis,
+                memo,
+                pools,
+                block_height,
+                block_hash,
+                current_height,
+                confirmations,
+            } => VerifyTransferResponse {
+                network: expected_network.to_string(),
+                merchant_address: self.target.encoded_address.clone(),
+                watch_only: true,
+                sync_error: None,
+                status: "confirming".to_string(),
+                txid: Some(txid),
+                memo: Some(memo),
+                amount_zatoshis: Some(amount_zatoshis),
+                pools: Some(
+                    pools
+                        .into_iter()
+                        .map(|p| p.as_protocol_str().to_string())
+                        .collect(),
+                ),
+                block_height: Some(block_height),
+                block_hash: Some(block_hash),
+                current_height: Some(current_height),
+                confirmations: Some(confirmations),
+            },
+            MatchedInvoiceTransfer::Confirmed {
+                txid,
+                amount_zatoshis,
+                memo,
+                pools,
+                block_height,
+                block_hash,
+                current_height,
+                confirmations,
+            } => VerifyTransferResponse {
+                network: expected_network.to_string(),
+                merchant_address: self.target.encoded_address.clone(),
+                watch_only: true,
+                sync_error: None,
+                status: "confirmed".to_string(),
+                txid: Some(txid),
+                memo: Some(memo),
+                amount_zatoshis: Some(amount_zatoshis),
+                pools: Some(
+                    pools
+                        .into_iter()
+                        .map(|p| p.as_protocol_str().to_string())
+                        .collect(),
+                ),
+                block_height: Some(block_height),
+                block_hash: Some(block_hash),
+                current_height: Some(current_height),
+                confirmations: Some(confirmations),
+            },
+        };
+
+        Ok(response)
+    }
+
+    /// Gracefully stops background supervision, stops continuous sync, drains save task, flushes
+    /// atomic wallet state to disk, and finally releases the single-writer directory lock.
+    pub async fn shutdown(&self) -> Result<(), SidecarError> {
+        let _ = self.stop_tx.send(true);
+        if let Some(handle) = self.supervisor_handle.lock().await.take() {
+            let _ = handle.await;
+        }
+
+        let mut shutdown_res = Ok(());
+        if let Some(mut client) = self.client.lock().await.take() {
+            shutdown_res = shutdown_sidecar(&mut client).await;
+            drop(client);
+        }
+
+        // Release exclusive file lock strictly after sync & persistence flush complete.
+        let _lock = self.wallet_lock.lock().await.take();
+        shutdown_res
+    }
+}
+
+async fn run_supervisor(
+    config: SidecarServiceConfig,
+    wallet: Arc<RwLock<LightWallet>>,
+    client_arc: Arc<Mutex<Option<LightClient>>>,
+    health: Arc<RwLock<RuntimeHealthState>>,
+    mut sync_rx: watch::Receiver<Option<pepper_sync::sync::SyncStatus>>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let expected_chain = expected_lightd_chain_name(config.chain_type);
+    let secrets = [config.ufvk.expose(), config.bearer_token.expose()];
+    let mut ticker =
+        tokio::time::interval(config.health_poll_interval.min(Duration::from_millis(500)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_info_check = Instant::now();
+    // Each `LightClient::sync()` starts with a fresh `watch::channel(None)`, so `is_some()` at
+    // supervisor entry proves this sync session already emitted at least one `SyncStatus`.
+    let mut sync_event_observed = sync_rx.borrow().is_some();
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        if sync_rx.has_changed().unwrap_or(false) {
+            let _ = sync_rx.borrow_and_update();
+            sync_event_observed = true;
+        }
+
+        let mut error_msg: Option<String> = None;
+        let mut sync_is_running = false;
+
+        {
+            let mut guard = client_arc.lock().await;
+            if let Some(client) = guard.as_mut() {
+                match client.sync_mode() {
+                    SyncMode::NotRunning => {
+                        if let Some((_action, desc)) = client.poll_sync_recovery() {
+                            error_msg = Some(sanitize_error_message(&desc, &secrets));
+                        } else {
+                            error_msg =
+                                Some("continuous sync task stopped unexpectedly".to_string());
+                        }
+                    }
+                    SyncMode::Paused => {
+                        error_msg = Some("continuous sync task is paused".to_string());
+                    }
+                    SyncMode::Shutdown => {
+                        error_msg = Some("continuous sync task is shutting down".to_string());
+                    }
+                    SyncMode::Running => {
+                        sync_is_running = true;
+                        if last_info_check.elapsed() >= config.info_refresh_interval {
+                            match tokio::time::timeout(config.request_timeout, client.info()).await
+                            {
+                                Ok(Ok(info)) if info.chain_name == expected_chain => {
+                                    last_info_check = Instant::now();
+                                }
+                                Ok(Ok(info)) => {
+                                    error_msg = Some(format!(
+                                        "indexer chain mismatch: expected \"{expected_chain}\", got \"{}\"",
+                                        info.chain_name
+                                    ));
+                                }
+                                Ok(Err(err)) => {
+                                    error_msg =
+                                        Some(sanitize_error_message(&err.to_string(), &secrets));
+                                }
+                                Err(_) => {
+                                    error_msg = Some("indexer health check timed out".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err_str) = error_msg {
+            let mut h = health.write().await;
+            h.sync_error = Some(err_str);
+            sync_event_observed = false;
+        } else if sync_is_running && sync_event_observed {
+            sync_event_observed = false;
+            let caught_up = {
+                let w = wallet.read().await;
+                is_wallet_caught_up(&w)
+            };
+
+            let status_complete = sync_rx
+                .borrow()
+                .as_ref()
+                .is_some_and(pepper_sync::sync::SyncStatus::is_complete);
+
+            if caught_up && status_complete {
+                let mut h = health.write().await;
+                h.initial_sync_completed = true;
+                h.last_synced_at = Some(Utc::now());
+                h.sync_error = None;
+            }
+        }
+
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                break;
+            }
+            changed = sync_rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        sync_event_observed = true;
+                    }
+                    Err(_) => {
+                        let mut h = health.write().await;
+                        h.sync_error = Some("sync status stream closed unexpectedly".to_string());
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {}
+        }
+    }
+}
+
+fn is_wallet_caught_up(wallet: &LightWallet) -> bool {
+    let last_known = wallet.sync_state.last_known_chain_height();
+    let highest_scanned = wallet.sync_state.highest_scanned_height();
+    let scan_ranges = wallet.sync_state.scan_ranges();
+    let all_scanned = !scan_ranges.is_empty()
+        && scan_ranges
+            .iter()
+            .all(|r| r.priority() == ScanPriority::Scanned);
+    let tip_ok = last_known.is_some_and(|h| u32::from(h) > 0);
+    tip_ok && highest_scanned == last_known && all_scanned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::BearerTokenSecret;
+    use crate::wallet::parse_ufvk_for_chain;
+    use bip0039::{English, Mnemonic};
+    use orchard::keys::Scope;
+    use zcash_keys::keys::UnifiedSpendingKey;
+    use zingo_test_vectors::seeds::CHIMNEY_BETTER_SEED;
+    use zingolib::testutils::mock_indexer::MockNet;
+
+    fn test_service_config(
+        net: &MockNet,
+        wallet_dir: &std::path::Path,
+        max_sync_age: Duration,
+    ) -> SidecarServiceConfig {
+        let mnemonic = Mnemonic::<English>::from_phrase(CHIMNEY_BETTER_SEED).unwrap();
+        let seed = mnemonic.to_seed("");
+        let usk = UnifiedSpendingKey::from_seed(&net.chain_type(), &seed, zip32::AccountId::ZERO)
+            .unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let ufvk_str = ufvk.encode(&net.chain_type()).unwrap();
+        let ufvk_mat = crate::secrets::UfvkMaterial::from_raw(ufvk_str).unwrap();
+        let parsed = parse_ufvk_for_chain(net.chain_type(), &ufvk_mat).unwrap();
+        let orchard_fvk = parsed.orchard().unwrap();
+        let orchard_addr = orchard_fvk.address_at(0u32, Scope::External);
+        let ua = zcash_keys::address::UnifiedAddress::from_receivers(
+            Some(orchard_addr),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .encode(&net.chain_type());
+
+        SidecarServiceConfig {
+            chain_type: net.chain_type(),
+            enforce_mainnet: false,
+            allow_insecure_remote_http: false,
+            bind_addr: "127.0.0.1:0".to_string(),
+            wallet_dir: wallet_dir.to_path_buf(),
+            indexer_uri: net.indexer_uri(),
+            birthday: MockNet::DEFAULT_BIRTHDAY,
+            merchant_address: ua,
+            ufvk: ufvk_mat,
+            bearer_token: BearerTokenSecret::from_raw("unit-test-token").unwrap(),
+            default_min_confirmations: 6,
+            request_timeout: Duration::from_secs(2),
+            max_request_bytes: 16 * 1024,
+            max_response_bytes: 64 * 1024,
+            max_sync_age,
+            health_poll_interval: Duration::from_millis(40),
+            info_refresh_interval: Duration::from_millis(80),
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_scan_and_paused_sync_fail_closed_despite_healthy_lightd_info() {
+        let net = MockNet::launch().await;
+        net.chain.write().await.mine_empty_blocks(2);
+        let wallet_dir = tempfile::tempdir().unwrap();
+        let cfg = test_service_config(&net, wallet_dir.path(), Duration::from_millis(450));
+        let service = SidecarService::start_with_config(cfg.clone())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !service.health_snapshot().await.ready {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("service became ready initially");
+
+        {
+            let w = service.wallet.read().await;
+            assert!(is_wallet_caught_up(&w));
+        }
+
+        // Pause sync engine: GetLightdInfo may no longer keep service ready; readiness fails closed.
+        {
+            let guard = service.client.lock().await;
+            guard.as_ref().unwrap().pause_sync().unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let h = service.health_snapshot().await;
+                if !h.ready && h.sync_error.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("paused sync reported error and ready=false");
+
+        // Clearing sync state proves incomplete ranges are never considered caught up and
+        // last_synced_at does not advance even while ticker/info interval runs.
+        {
+            let mut w = service.wallet.write().await;
+            w.sync_state = pepper_sync::wallet::SyncState::new();
+            assert!(!is_wallet_caught_up(&w));
+        }
+        let before_ts = service.health_snapshot().await.last_synced_at;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = service.health_snapshot().await;
+        assert!(!after.ready);
+        assert_eq!(after.last_synced_at, before_ts);
+
+        // Resume before shutdown so stop_sync succeeds cleanly.
+        {
+            let guard = service.client.lock().await;
+            let _ = guard.as_ref().unwrap().resume_sync();
+        }
+        service.shutdown().await.unwrap();
+    }
+}

@@ -84,12 +84,12 @@ export default function Hero({ onExploreDemo, backendHealth = {}, onOpenPaywall 
               {backendHealth.online && backendHealth.scannerReady ? (
                 <>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                  <span className="text-emerald-800 font-medium">Zcash Testnet Scanner Connected</span>
+                  <span className="text-emerald-800 font-medium">{backendHealth.network || 'Zcash'} Scanner Connected</span>
                 </>
               ) : backendHealth.online ? (
                 <>
                   <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-                  <span className="text-amber-800 font-medium">Zcash Testnet Scanner Syncing</span>
+                  <span className="text-amber-800 font-medium">Backend Online · Scanner Not Ready</span>
                 </>
               ) : (
                 <>

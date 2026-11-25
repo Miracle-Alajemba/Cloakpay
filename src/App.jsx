@@ -24,6 +24,7 @@ export default function App() {
     online: false,
     network: 'Zcash Testnet',
     scannerReady: false,
+    minConfirmations: 1,
     currentHeight: 0,
     merchantAddress: null,
   });
@@ -42,6 +43,7 @@ export default function App() {
             online: true,
             network: data.network || 'Zcash Testnet',
             scannerReady: !!data.scanner?.ready,
+            minConfirmations: Number.isInteger(data.minConfirmations) ? data.minConfirmations : 1,
             currentHeight: data.scanner?.currentHeight || 0,
             merchantAddress: data.merchantAddress,
           });
@@ -53,6 +55,7 @@ export default function App() {
             online: false,
             network: 'Zcash Testnet',
             scannerReady: false,
+            minConfirmations: 1,
             currentHeight: 0,
             merchantAddress: null,
           });
@@ -129,6 +132,7 @@ export default function App() {
         onPaymentSuccess={handlePaymentSuccess}
         sessionId={sessionId}
         queryPrompt={activeQueryPrompt}
+        backendHealth={backendHealth}
       />
 
       {/* Footer */}
