@@ -264,8 +264,8 @@ export default function CodeIntegration() {
 
         </div>
 
-        {/* Package vs. Sidecar & Demo Scope Note */}
-        <div className="max-w-4xl mx-auto mt-6 p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 font-sans leading-relaxed shadow-2xs space-y-1.5">
+        {/* Package vs. Sidecar Note */}
+        <div className="max-w-4xl mx-auto mt-6 p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 font-sans leading-relaxed shadow-2xs">
           <p>
             <strong className="text-slate-900">Package vs. Sidecar:</strong> <code className="font-mono text-[11px] text-slate-800">@cloakpay/express</code> provides the middleware and store. Live payment verification requires the separately running Rust sidecar (<code className="font-mono text-[11px] text-slate-800">services/zcash-sidecar</code>) or a custom <code className="font-mono text-[11px] text-slate-800">verifier</code>. See the{' '}
             <a
@@ -276,9 +276,6 @@ export default function CodeIntegration() {
             >
               documentation
             </a>.
-          </p>
-          <p>
-            The hosted demo is simulated and does not send real ZEC; live Mainnet payment-to-unlock is still being tested.
           </p>
         </div>
 
