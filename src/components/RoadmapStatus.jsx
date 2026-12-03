@@ -38,11 +38,11 @@ export default function RoadmapStatus() {
     },
     {
       title: 'Non-Custodial Architecture',
-      desc: 'Payment verification occurs directly on merchant nodes using Incoming Viewing Keys without holding customer funds.'
+      desc: 'Payment verification runs through the Rust/Zingo watch-only sidecar using a Unified Full Viewing Key (UFVK) with zero spending keys or spending authority.'
     },
     {
       title: 'Open Standards Compliance',
-      desc: 'Built on standard HTTP payment semantics (RFC 9110) and standard Zcash payment request URIs (ZIP-321).'
+      desc: 'Built on HTTP 402 (RFC 9110 §15.5.3) via CloakPay’s application-level WWW-Authenticate: Zcash-ZIP321 challenge scheme and ZIP-321 URIs.'
     }
   ];
 

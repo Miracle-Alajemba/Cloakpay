@@ -40,12 +40,12 @@ export default function ProtocolFlow() {
     {
       step: '01',
       title: 'HTTP 402 Challenge Issued',
-      badge: 'Client & API Gateway',
-      description: 'A client calls an API endpoint without a valid token. The API gateway returns HTTP 402 Payment Required with a ZIP-321 payment request containing the price, recipient address, and an ephemeral session token.',
+      badge: 'Client & @cloakpay/express',
+      description: 'A client calls a protected endpoint without a session header. The middleware returns HTTP 402 Payment Required with CloakPay’s application-level WWW-Authenticate: Zcash-ZIP321 challenge scheme and a ZIP-321 payment URI.',
       details: [
         'Returns HTTP 402 with CloakPay’s payment challenge; RFC 9110 reserves the status code for future use.',
-        'Includes ZIP-321 URI with Base64url-encoded memo parameter',
-        'Session token is tied to the caller request session',
+        'Includes ZIP-321 URI with Base64url-encoded memo parameter (RFC 4648 §5)',
+        'Binds challenge to network, amountZatoshis, route, method, and request hash',
       ],
       icon: FileTerminal,
     },
@@ -53,7 +53,7 @@ export default function ProtocolFlow() {
       step: '02',
       title: 'Shielded Zcash Payment Broadcast',
       badge: 'Orchard Shielded Pool',
-      description: 'The user or client wallet broadcasts a shielded Zcash transaction. The transaction embeds the session token into the 512-byte encrypted memo field.',
+      description: 'In the intended flow, the user or client wallet broadcasts a shielded Zcash transaction embedding the session token into the 512-byte encrypted memo field.',
       details: [
         'Sender, recipient, and amount are shielded on-chain',
         'Memo encrypted with ChaCha20-Poly1305 to recipient note key',
@@ -63,12 +63,12 @@ export default function ProtocolFlow() {
     },
     {
       step: '03',
-      title: 'Incoming Viewing Key (IVK) Detection',
-      badge: 'API Provider Node',
-      description: 'The API provider scans incoming notes using an Incoming Viewing Key (IVK). When the matching session token decrypts, access is granted to the requesting client.',
+      title: 'Watch-Only UFVK Detection & Unlock (Intended Flow)',
+      badge: 'Rust Sidecar + Turso Store',
+      description: 'In the intended flow, the Rust/Zingo watch-only sidecar scans incoming Orchard notes using a Unified Full Viewing Key (UFVK), and TursoSessionStore atomically locks the txid and grants access once confirmed. Funded Mainnet payment-to-unlock has not yet been verified end-to-end.',
       details: [
-        'IVK has zero spending authority (least-privilege design)',
-        'Supports mempool or block-level confirmation thresholds',
+        'UFVK sidecar holds zero spending keys or spending authority',
+        'Enforces confirmation thresholds (1 on Testnet, 6 on Mainnet)',
         'No user account or credit card required',
       ],
       icon: Cpu,
@@ -89,7 +89,7 @@ export default function ProtocolFlow() {
             How CloakPay works under the hood
           </h2>
           <p className="mt-3 text-slate-600 text-sm sm:text-base leading-relaxed font-sans">
-            RFC 9110 reserves HTTP 402 (&lsquo;Payment Required&rsquo;) for future use; it does not define a payment protocol. CloakPay uses 402 as its application-level payment challenge and supplies payment instructions using a ZIP-321 URI.
+            RFC 9110 reserves HTTP 402 (&lsquo;Payment Required&rsquo;, §15.5.3) for future use; it does not define a payment protocol. CloakPay uses 402 as its application-level payment challenge (via <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200 text-slate-800">WWW-Authenticate: Zcash-ZIP321</code>) and supplies payment instructions using a ZIP-321 URI.
           </p>
         </div>
 
@@ -150,12 +150,11 @@ export default function ProtocolFlow() {
               <span>LEAST-PRIVILEGE SECURITY DESIGN</span>
             </div>
             <h3 className="text-lg font-semibold text-slate-900 font-display">
-              Why Incoming Viewing Keys (IVKs) protect API providers
+              Why the watch-only UFVK sidecar protects API providers
             </h3>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed font-sans">
-              API providers only deploy an <strong>Incoming Viewing Key (IVK)</strong> to their servers.
-              An IVK allows scanning for incoming transactions and decrypting the memo field to authenticate session tokens,
-              but has zero authority to spend funds or view outgoing transactions. Spending keys remain in cold storage.
+              The Rust/Zingo watch-only sidecar is designed to use a <strong>Unified Full Viewing Key (UFVK)</strong> to detect incoming Orchard transfers and decrypt session memos,
+              while holding zero spending keys or spending authority (spending keys remain isolated offline). An earlier standalone sidecar Mainnet sync test passed, while the Dec 3, 2026 integrated backend check reported <code className="font-mono text-xs bg-slate-100 px-1 py-0.5 rounded border border-slate-200 text-slate-800">scanner ready=false</code> and <code className="font-mono text-xs bg-slate-100 px-1 py-0.5 rounded border border-slate-200 text-slate-800">currentHeight=0</code>.
             </p>
           </div>
 

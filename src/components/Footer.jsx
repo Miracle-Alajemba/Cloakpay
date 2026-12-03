@@ -75,7 +75,7 @@ export default function Footer({ onOpenDemo }) {
         {/* Bottom Metadata */}
         <div className="pt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-slate-500">
           <p>
-            RFC 9110 and ZIP-321 specification compliant micropayments
+            Application-level HTTP 402 (RFC 9110 §15.5.3) &amp; ZIP-321 challenges via @cloakpay/express (0.1.0)
           </p>
           <div className="font-mono text-[11px] text-slate-500">
             © 2026 CloakPay. MIT License.

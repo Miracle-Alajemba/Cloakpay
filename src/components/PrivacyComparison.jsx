@@ -8,21 +8,21 @@ export default function PrivacyComparison() {
   const comparisons = [
     {
       metric: 'Sender Identity on Ledger',
-      cloakpay: { value: 'Concealed when shielded', sub: 'Proposed design: sender address hidden from public blockchain when sending from shielded pool' },
+      cloakpay: { value: 'Concealed when shielded', sub: 'Sender address hidden from public blockchain observers when paid from Zcash Orchard shielded pool' },
       lightning: { value: 'Public node pubkey', sub: 'Routing node pubkeys are public; private channels offer variable privacy depending on setup' },
       publicChain: { value: 'Public wallet address', sub: 'Sender address and balance history visible on public ledger' },
       traditional: { value: 'Cardholder / account identity', sub: 'Card payments link legal name, billing address, and bank profile' },
     },
     {
       metric: 'Account Registration Requirement',
-      cloakpay: { value: 'No account needed (Design goal)', sub: 'Planned per-request challenge; simulated in current demo' },
+      cloakpay: { value: 'No account needed', sub: 'Implemented in @cloakpay/express HTTP 402 flow; simulated in the hosted UI demo' },
       lightning: { value: 'Varies by wallet / service', sub: 'Custodial wallets often require accounts; non-custodial nodes do not' },
       publicChain: { value: 'No account, but wallet required', sub: 'Transactions require a funded crypto wallet and signed payload' },
       traditional: { value: 'Mandatory registration / KYC', sub: 'Typically requires customer account, email, and billing profile' },
     },
     {
       metric: 'On-Chain Transaction Graph',
-      cloakpay: { value: 'Concealed in shielded pool', sub: 'Planned use of Orchard shielded pool hides sender, recipient, and amount' },
+      cloakpay: { value: 'Concealed in Orchard pool', sub: 'Orchard shielded notes hide sender, recipient, and amount; design uses a watch-only UFVK sidecar (funded Mainnet payment-to-unlock not yet verified end-to-end)' },
       lightning: { value: 'Off-chain payment routing', sub: 'Individual payments not on-chain; routing channel capacity and topology are observable' },
       publicChain: { value: 'Public transaction graph', sub: 'Transfers, amounts, timestamps, and contract calls are publicly indexable' },
       traditional: { value: 'Centralized financial records', sub: 'Transactions stored internally across payment processors and banks' },
@@ -57,7 +57,7 @@ export default function PrivacyComparison() {
             How CloakPay compares to traditional and Web3 payment models
           </h2>
           <p className="mt-3 text-slate-600 text-sm sm:text-base leading-relaxed font-sans max-w-2xl mx-auto">
-            Traditional gateways require subscriptions and accounts. Public blockchains expose persistent wallet addresses. CloakPay proposes per-request micropayments using shielded Zcash (currently simulated).
+            Traditional gateways require subscriptions and accounts. Public blockchains expose persistent wallet addresses. CloakPay’s architecture pairs HTTP 402 challenges with shielded Zcash Orchard transfers, a watch-only Rust UFVK sidecar, and Turso session locking (simulated in the hosted UI demo; funded Mainnet payment-to-unlock is not yet verified end-to-end).
           </p>
         </div>
 
@@ -77,11 +77,11 @@ export default function PrivacyComparison() {
                       <div className="flex items-center gap-2">
                         <span className="w-2 h-2 rounded-full bg-emerald-500" />
                         <span className="text-sm font-semibold text-emerald-950 font-sans">
-                          CloakPay (Proposed Zcash Model)
+                          CloakPay (HTTP 402 + Shielded Zcash)
                         </span>
                       </div>
                       <span className="text-[10px] text-emerald-800 font-mono block mt-0.5">
-                        Design Goal • Demo Simulated
+                        UFVK Sidecar + Turso • UI Demo Simulated
                       </span>
                     </div>
                   </th>

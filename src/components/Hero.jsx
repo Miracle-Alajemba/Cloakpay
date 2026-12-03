@@ -141,7 +141,7 @@ export default function Hero({ onExploreDemo, backendHealth = {}, onOpenPaywall 
             {/* Brief Payment Status Disclosure near action */}
             <div className="mt-4 flex items-center gap-2 text-xs text-slate-500 font-mono">
               <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
-              <span>Includes Live Zcash Testnet (0.001 TAZ) and Standalone Simulator modes.</span>
+              <span>Interactive demo supports Testnet challenge mode (0.001 TAZ) and Standalone Simulator (no real payment is made).</span>
             </div>
 
           </div>
@@ -187,7 +187,7 @@ export default function Hero({ onExploreDemo, backendHealth = {}, onOpenPaywall 
                   <div className="p-3 rounded-lg bg-white border border-slate-200/80 space-y-1 shadow-2xs">
                     <span className="text-slate-500 block font-mono text-[11px]">Settlement Pool</span>
                     <span className="text-sm font-semibold text-slate-900 block">Shielded Orchard</span>
-                    <span className="text-[11px] text-emerald-700 block font-mono">ZIP-321 Memo Note</span>
+                    <span className="text-[11px] text-emerald-700 block font-mono">ZIP-321 Base64url Memo</span>
                   </div>
                 </div>
 
@@ -208,7 +208,7 @@ export default function Hero({ onExploreDemo, backendHealth = {}, onOpenPaywall 
 
               {/* Product Window Footer */}
               <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200/80 flex items-center justify-between text-[11px] font-mono text-slate-500">
-                <span>ZIP-321 and RFC 9110 Specification</span>
+                <span>Built on HTTP 402 (RFC 9110 §15.5.3) &amp; ZIP-321</span>
                 <span className="text-emerald-700 font-medium">No Account Needed</span>
               </div>
 
@@ -243,10 +243,10 @@ export default function Hero({ onExploreDemo, backendHealth = {}, onOpenPaywall 
           <div className="p-4 rounded-lg bg-white border border-slate-200/80 shadow-2xs space-y-1.5">
             <div className="flex items-center gap-2">
               <span className="flex items-center justify-center w-5 h-5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-mono font-semibold">3</span>
-              <h3 className="text-sm font-semibold text-slate-900 font-sans">CloakPay verifies the payment and grants access.</h3>
+              <h3 className="text-sm font-semibold text-slate-900 font-sans">Intended flow: CloakPay verifies the payment and grants access.</h3>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed font-sans pl-7">
-              The watch-only scanner detects the matching shielded note on-chain. Once confirmed, the requested payload is unlocked.
+              In the intended payment flow, the watch-only UFVK sidecar detects the matching Orchard note on-chain and unlocks the payload once confirmed. The hosted UI runs a simulated Testnet demo; live Mainnet settlement is not yet verified end-to-end.
             </p>
           </div>
 

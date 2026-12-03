@@ -198,10 +198,15 @@ test('PrivacyComparison contains the fact-checked technical-boundary note and si
   assert(privacyJsx.includes('Shielded Zcash can hide transaction details from public blockchain observers when shielded transactions are used. It does not make API use anonymous: the API provider can see the request it receives and may receive the caller’s IP address and connection metadata. CloakPay’s current demo simulates payment verification; it does not send real ZEC.'), 'Exact technical boundary note missing in PrivacyComparison');
 });
 
-test('CodeIntegration uses Incoming Viewing Key (ivk), never Full Viewing Key (fvk)', () => {
+test('CodeIntegration showcases @cloakpay/express API and UFVK watch-only sidecar without stale IVK-only claims', () => {
   const codeJsx = readComponent('CodeIntegration.jsx');
-  assert(!codeJsx.includes('fvk:'), 'fvk found in CodeIntegration - must use ivk');
-  assert(codeJsx.includes('ivk:'), 'ivk property missing in CodeIntegration');
+  assert(!codeJsx.includes('@cloakpay/sdk'), 'Stale @cloakpay/sdk reference found in CodeIntegration');
+  assert(!codeJsx.includes('ivk:'), 'Stale ivk property found in CodeIntegration');
+  assert(codeJsx.includes('npm install @cloakpay/express'), 'npm install @cloakpay/express missing in CodeIntegration');
+  assert(codeJsx.includes('cloakPayGate'), 'cloakPayGate export missing in CodeIntegration');
+  assert(codeJsx.includes('SidecarScannerClient'), 'SidecarScannerClient export missing in CodeIntegration');
+  assert(codeJsx.includes('TursoSessionStore'), 'TursoSessionStore export missing in CodeIntegration');
+  assert(codeJsx.includes('Unified Full Viewing Key (UFVK)'), 'UFVK watch-only description missing in CodeIntegration');
 });
 
 test('ProtocolFlow accurately describes HTTP 402 and RFC 9110 (full explanation and short bullet)', () => {
@@ -269,7 +274,7 @@ test('AiDemoTerminal features typewriter word-by-word streaming and Instant Reve
 test('AiDemoTerminal renders Decoded Memo [Judges] tab and HTTP 402 Inspector tab', () => {
   assert(aiDemoJsx.includes("viewMode === 'memo-inspector'"), 'memo-inspector view mode missing');
   assert(aiDemoJsx.includes("viewMode === 'inspector'"), 'HTTP 402 wire inspector view mode missing');
-  assert(aiDemoJsx.includes('WWW-Authenticate: CloakPay'), 'WWW-Authenticate header missing in inspector');
+  assert(aiDemoJsx.includes('WWW-Authenticate: Zcash-ZIP321'), 'WWW-Authenticate: Zcash-ZIP321 header missing in inspector');
   assert(aiDemoJsx.includes('Structured 512-Byte Memo Schema'), 'Structured memo schema table missing');
 });
 

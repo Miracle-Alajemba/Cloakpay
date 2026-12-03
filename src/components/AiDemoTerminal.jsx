@@ -43,7 +43,7 @@ Royalty distributions shall execute unconditionally via HTTP 402 endpoints utili
 Any controversy, claim, or breach arising from this Circuit Assignment shall be settled exclusively by arbitration administered by the Swiss Arbitration Centre under the Swiss Rules of International Arbitration, seated in Zurich, Switzerland. The proceedings shall be conducted in English, with evidentiary zero-knowledge proofs submitted as self-authenticating cryptographic exhibits.
 
 5. NON-DISCLOSURE OF VIEWING KEYS:
-Full incoming viewing keys (IVK) remain solely within the hardware enclave of the Sovereign Trust. No third-party auditor may subpoena secret viewing keys without formal letters rogatory conforming to the Hague Evidence Convention.`
+Watch-only Unified Full Viewing Keys (UFVKs) remain solely within the isolated verification environment. No third-party auditor may subpoena secret viewing keys without formal letters rogatory conforming to the Hague Evidence Convention.`
   },
   {
     id: 'smart-contract-audit',
@@ -64,7 +64,7 @@ Mempool Replay Attack Surface: If an attacker intercepts the plaintext session t
 REMEDIATION: Enforce end-to-end TLS 1.3 with Certificate Transparency and embed an ephemeral Ed25519 client public key in the HTTP Authorization challenge header.
 
 FINDING 3 [PRIVACY CORRELATION RISK]:
-Transaction output amounts must adhere strictly to quantized buckets (e.g., exactly 0.005 ZEC or 0.01 ZEC) to thwart blockchain clustering heuristics that monitor anomalous fractionals.`
+Transaction output amounts must adhere strictly to quantized buckets (e.g., exactly 0.001 ZEC or 0.01 ZEC) to thwart blockchain clustering heuristics that monitor anomalous fractionals.`
   },
   {
     id: 'decentralized-media',
@@ -76,7 +76,7 @@ Protocol: HTTP 402 Pay-Per-Chunk (Byte-Range 206 Protected Gateways)
 Asset: Master Audio Archive [Lossless 24-bit 96kHz FLAC]
 
 OVERVIEW:
-Media chunks are partitioned into 1.5MB segmented payloads. The client player requests /media/chunk_0042.bin. The reverse-proxy returns status code 402 with X-Zcash-Payment-Uri headers.
+Media chunks are partitioned into 1.5MB segmented payloads. The client player requests /media/chunk_0042.bin. The reverse-proxy returns status code 402 with WWW-Authenticate: Zcash-ZIP321 headers.
 
 AUTHENTICATION PIPELINE:
 Client wallet signs an Orchard shielded output of 0.001 ZEC with memo 'CHUNK:42:EXP_1731234900'. Media gateway verifies the note in mempool and issues an HTTP 206 Partial Content response...`,
@@ -215,14 +215,14 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
     setTimeout(() => setCopiedResponse(false), 2000);
   };
 
-  // ZIP-321 Spec details
+  // ZIP-321 Spec details (aligned with Testnet simulation / @cloakpay/express defaults)
   const effectiveSessionId = unlockedSessionId || 'sess_9e14a8f9c';
-  const plaintextMemo = `CloakPay:${effectiveSessionId}|amt=0.005|nonce=0x7b84f3e2|scope=api:inference`;
+  const plaintextMemo = `cp_testnet_${effectiveSessionId.replace(/^sess_/, '')}`;
   const base64urlMemo = encodeZip321Memo(plaintextMemo);
-  const sampleRecipientAddress = 'u1m6f94r727tt69g2sqg0x7x3a5h4g2k7w90mclp49q8vj9e450nsl8270xvw3v8w6n72u03h8xrqsqq48dyp';
+  const sampleRecipientAddress = 'utest193cduapq3ggad4fxvzuqsy35nlx74j25dv0ru2mmfnvdfa95hmxggahrgln5p4092289n7rzvy6wapm5fqpw2ymj4k2eaxktyudr5wt8';
   const fullZip321Uri = buildZip321Uri({
     address: sampleRecipientAddress,
-    amount: '0.005',
+    amount: '0.001',
     memo: plaintextMemo
   });
 
@@ -381,13 +381,13 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                       Payment Verified (Simulation) — Access Granted
                     </span>
                     <span className="text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.2 rounded font-mono">
-                      IVK Note Verified
+                      UFVK Demo Verified
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-600 font-sans flex items-center gap-2 mt-0.5">
                     <span>Session: <code className="text-emerald-800 font-mono font-medium">{effectiveSessionId}</code></span>
                     <span>•</span>
-                    <span>Incoming viewing key decrypted memo</span>
+                    <span>Simulated watch-only UFVK memo verification</span>
                   </div>
                 </div>
               </div>
@@ -490,7 +490,7 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                           </button>
 
                           <p className="mt-3 text-[11px] text-slate-500 font-sans">
-                            Live Testnet and Standalone Simulator modes available in paywall dialog.
+                            Testnet challenge mode and Standalone Simulator available in paywall dialog (no real Mainnet checkout).
                           </p>
                         </div>
 
@@ -551,7 +551,9 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                               </span>
                             ) : (
                               <span className="text-emerald-700 font-mono font-medium">
-                                ✓ Stream Complete · On-chain note confirmed
+                                {backendHealth.online && backendHealth.scannerReady
+                                  ? '✓ Stream Complete · Testnet note confirmed'
+                                  : '✓ Stream Complete · Simulation complete (no real payment)'}
                               </span>
                             )}
                           </div>
@@ -577,14 +579,14 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                   </div>
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900 font-display flex items-center gap-2">
-                      <span>ZIP-321 Base64url Memo & Incoming Viewing Key (IVK) Verification</span>
+                      <span>ZIP-321 Base64url Memo &amp; Watch-Only UFVK Verification</span>
                       <span className="text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded font-mono">
                         Spec Compliant
                       </span>
                     </h3>
                     <p className="text-xs text-slate-600 mt-1 leading-relaxed font-sans">
-                      Under ZIP-321, payment request URIs require the <code className="text-emerald-800 font-semibold">memo=</code> parameter to be Base64url-encoded without padding.
-                      The API provider uses an <strong>Incoming Viewing Key (IVK)</strong>—the least-privileged viewing key—to detect the transaction and decrypt the memo without holding any spending authority.
+                      Under ZIP-321, payment request URIs require the <code className="text-emerald-800 font-semibold">memo=</code> parameter to be Base64url-encoded without padding (RFC 4648 §5).
+                      The Rust/Zingo watch-only sidecar uses a <strong>Unified Full Viewing Key (UFVK)</strong> to detect incoming Orchard transfers and decrypt the memo while holding zero spending keys or spending authority.
                     </p>
                   </div>
                 </div>
@@ -642,32 +644,32 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                     </div>
                   </div>
 
-                  {/* Right: What CloakPay Node Decrypts via IVK */}
+                  {/* Right: What Watch-Only UFVK Sidecar Decrypts */}
                   <div className="p-4 rounded-xl bg-white border border-emerald-300 space-y-3 shadow-2xs">
                     <div className="flex items-center justify-between pb-2 border-b border-emerald-100">
                       <span className="text-[11px] font-semibold text-emerald-800 uppercase tracking-wider flex items-center gap-1.5 font-sans">
                         <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                        2. API Provider Decrypts via IVK
+                        2. Watch-Only Sidecar Decrypts via UFVK
                       </span>
-                      <span className="text-[10px] text-emerald-800 font-mono">Least-Privilege</span>
+                      <span className="text-[10px] text-emerald-800 font-mono">Zero Spending Keys</span>
                     </div>
 
                     <div className="space-y-2 text-[11px]">
                       <div className="flex justify-between py-1 border-b border-slate-50">
                         <span className="text-slate-500">Key Type:</span>
-                        <span className="text-emerald-800 font-mono font-medium">Incoming Viewing Key (IVK)</span>
+                        <span className="text-emerald-800 font-mono font-medium">Unified Full Viewing Key (UFVK)</span>
                       </div>
                       <div className="flex justify-between py-1 border-b border-slate-50">
                         <span className="text-slate-500">Spending Authority:</span>
-                        <span className="text-slate-700 font-medium">None (Cannot spend funds)</span>
+                        <span className="text-slate-700 font-medium">None (Zero spending keys)</span>
                       </div>
                       <div className="flex justify-between py-1 border-b border-slate-50">
-                        <span className="text-slate-500">Extracted Session Token:</span>
-                        <span className="text-emerald-800 font-semibold">{effectiveSessionId}</span>
+                        <span className="text-slate-500">Extracted Session Memo:</span>
+                        <span className="text-emerald-800 font-semibold">{plaintextMemo}</span>
                       </div>
                       <div className="flex justify-between py-1 border-b border-slate-50">
-                        <span className="text-slate-500">Authentication Result:</span>
-                        <span className="text-emerald-800 font-semibold">Binds to HTTP 402 challenge</span>
+                        <span className="text-slate-500">Replay Protection:</span>
+                        <span className="text-emerald-800 font-semibold">Turso txid uniqueness lock</span>
                       </div>
                     </div>
 
@@ -698,14 +700,14 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                 <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 font-sans flex items-start gap-2.5">
                   <AlertCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                   <p className="leading-relaxed">
-                    <strong>Technical Clarification for Auditors:</strong> Shielded Zcash can hide transaction details from public blockchain observers when shielded transactions are used. It does not make API use anonymous: the API provider can see the request it receives and may receive the caller’s IP address and connection metadata. CloakPay’s current demo simulates payment verification; it does not send real ZEC.
+                    <strong>Technical Clarification for Auditors:</strong> Shielded Zcash can hide transaction details from public blockchain observers when shielded transactions are used. It does not make API use anonymous: the API provider can see the request it receives and may receive the caller’s IP address and connection metadata. CloakPay’s hosted UI demo simulates payment verification; live Mainnet end-to-end Orchard payment settlement has not yet been executed on-chain.
                   </p>
                 </div>
 
                 {/* Structured Payload Breakdown Table */}
                 <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-3 shadow-2xs">
                   <h4 className="text-xs font-semibold text-slate-800 uppercase tracking-wider font-sans">
-                    Structured 512-Byte Memo Schema (RFC-CLOAKPAY-01)
+                    Structured 512-Byte Memo Schema (@cloakpay/express)
                   </h4>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
@@ -718,29 +720,29 @@ export default function AiDemoTerminal({ onTriggerPaywall, isUnlocked, unlockedS
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         <tr>
-                          <td className="py-2 px-3 text-emerald-700 font-medium">Protocol Prefix</td>
-                          <td className="py-2 px-3 text-slate-700">CloakPay:</td>
-                          <td className="py-2 px-3 text-slate-500">Namespace filter for the provider's IVK scanner</td>
+                          <td className="py-2 px-3 text-emerald-700 font-medium">Network Prefix</td>
+                          <td className="py-2 px-3 text-slate-700">cp_testnet_ / cp_mainnet_</td>
+                          <td className="py-2 px-3 text-slate-500">Network-scoped prefix matched by the UFVK watch-only sidecar</td>
                         </tr>
                         <tr>
-                          <td className="py-2 px-3 text-emerald-700 font-medium">Session Token</td>
-                          <td className="py-2 px-3 text-slate-900 font-semibold">{effectiveSessionId}</td>
-                          <td className="py-2 px-3 text-slate-500">Binds transaction to client's specific HTTP request</td>
+                          <td className="py-2 px-3 text-emerald-700 font-medium">Challenge Memo</td>
+                          <td className="py-2 px-3 text-slate-900 font-semibold">{plaintextMemo}</td>
+                          <td className="py-2 px-3 text-slate-500">128-bit session entropy binding note to HTTP request</td>
                         </tr>
                         <tr>
                           <td className="py-2 px-3 text-emerald-700 font-medium">Amount</td>
-                          <td className="py-2 px-3 text-slate-700 tabular-nums">0.005 ZEC</td>
-                          <td className="py-2 px-3 text-slate-500">Expected payment amount per request</td>
+                          <td className="py-2 px-3 text-slate-700 tabular-nums">0.001 TAZ (100,000 zatoshis)</td>
+                          <td className="py-2 px-3 text-slate-500">Exact integer zatoshi amount verified on-chain</td>
                         </tr>
                         <tr>
-                          <td className="py-2 px-3 text-emerald-700 font-medium">Nonce</td>
-                          <td className="py-2 px-3 text-slate-700">0x7b84f3e2</td>
-                          <td className="py-2 px-3 text-slate-500">Anti-replay defense against memo reuse</td>
+                          <td className="py-2 px-3 text-emerald-700 font-medium">Confirmations</td>
+                          <td className="py-2 px-3 text-slate-700">1 (Testnet) / 6 (Mainnet)</td>
+                          <td className="py-2 px-3 text-slate-500">Minimum Orchard block confirmations before unlock</td>
                         </tr>
                         <tr>
-                          <td className="py-2 px-3 text-emerald-700 font-medium">Scope</td>
-                          <td className="py-2 px-3 text-slate-700">api:inference</td>
-                          <td className="py-2 px-3 text-slate-500">Requested API service access scope</td>
+                          <td className="py-2 px-3 text-emerald-700 font-medium">Replay Lock</td>
+                          <td className="py-2 px-3 text-slate-700">TursoSessionStore (txid)</td>
+                          <td className="py-2 px-3 text-slate-500">Atomic database-level txid uniqueness lock</td>
                         </tr>
                       </tbody>
                     </table>
@@ -773,31 +775,41 @@ Accept: text/event-stream
                 <div>
                   <div className="text-amber-800 text-[11px] font-semibold mb-1 uppercase tracking-wider flex items-center gap-1.5 font-sans">
                     <span className="w-2 h-2 rounded-full bg-amber-500" />
-                    2. Server Returns HTTP 402 Payment Required:
+                    2. Server Returns HTTP 402 Payment Required (@cloakpay/express):
                   </div>
                   <pre className="p-3 rounded-lg bg-amber-50/60 border border-amber-200 text-amber-950 overflow-x-auto text-[11px] shadow-2xs">
 {`HTTP/1.1 402 Payment Required
-Content-Type: application/problem+json
-WWW-Authenticate: CloakPay realm="session_${effectiveSessionId}",
-  zcash_uri="zcash:${sampleRecipientAddress}?amount=0.005&memo=${base64urlMemo}",
-  memo_base64url="${base64urlMemo}",
-  expiry="300"
-X-CloakPay-Status: PaymentRequested
-Retry-After: 3`}
+Content-Type: application/json
+WWW-Authenticate: Zcash-ZIP321 address="${sampleRecipientAddress}", amount="0.001", memo="${base64urlMemo}"
+
+{
+  "error": "Payment Required",
+  "status": 402,
+  "network": "Zcash Testnet",
+  "pricing": { "amountZatoshis": 100000, "amountZEC": "0.001", "token": "TAZ" },
+  "session": {
+    "sessionId": "${effectiveSessionId}",
+    "memo": "${plaintextMemo}",
+    "zip321Uri": "${fullZip321Uri}"
+  }
+}`}
                   </pre>
+                  <p className="mt-1.5 text-[11px] text-slate-500 font-sans">
+                    <code>WWW-Authenticate: Zcash-ZIP321</code> is CloakPay’s application-level challenge scheme built on HTTP 402 (RFC 9110 §15.5.3) and ZIP-321 URIs.
+                  </p>
                 </div>
 
                 {isUnlocked && (
                   <div>
                     <div className="text-emerald-800 text-[11px] font-semibold mb-1 uppercase tracking-wider flex items-center gap-1.5 font-sans">
                       <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                      3. Server Detects Memo via IVK & Returns 200 OK:
+                      3. Client Retries with X-CloakPay-Session; Sidecar Verifies via UFVK &amp; Middleware Returns 200 OK:
                     </div>
                     <pre className="p-3 rounded-lg bg-emerald-50/60 border border-emerald-200 text-emerald-950 overflow-x-auto text-[11px] shadow-2xs">
-{`HTTP/1.1 200 OK
-Content-Type: text/event-stream
-X-CloakPay-Settlement: ShieldedNoteDetected (IVK Match)
-X-CloakPay-Memo: CloakPay:${effectiveSessionId}
+{`// Retry header: X-CloakPay-Session: ${effectiveSessionId}
+// Sidecar checks Orchard note via UFVK -> TursoSessionStore locks txid
+HTTP/1.1 200 OK
+Content-Type: application/json
 Cache-Control: no-cache, no-store`}
                     </pre>
                   </div>

@@ -34,15 +34,18 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
   const [liveTxid, setLiveTxid] = useState(null);
   const [statusMessage, setStatusMessage] = useState('');
 
-  // Fallback / Simulator parameters (preserves test-e2e assertions)
-  const amountZEC = paymentMode === 'testnet' && liveSession ? liveSession.amountZEC : '0.005';
-  const usdValue = paymentMode === 'testnet' ? 'Testnet TAZ (no real-world value)' : '~$0.18';
+  // Fallback / Simulator parameters (Testnet-aligned; no real payment in standalone mode)
+  const defaultDemoAddress =
+    'utest193cduapq3ggad4fxvzuqsy35nlx74j25dv0ru2mmfnvdfa95hmxggahrgln5p4092289n7rzvy6wapm5fqpw2ymj4k2eaxktyudr5wt8';
+  const sessionSuffix = (initialSessionId || '9e14a8f9c').replace(/^sess_/, '');
+  const amountZEC = paymentMode === 'testnet' && liveSession ? liveSession.amountZEC : '0.001';
+  const usdValue = paymentMode === 'testnet' ? 'Testnet TAZ (no real-world value)' : 'Simulation — no real payment is made';
   const zcashUnifiedAddress = paymentMode === 'testnet' && liveSession
     ? liveSession.merchantAddress
-    : 'u1m6f94r727tt69g2sqg0x7x3a5h4g2k7w90mclp49q8vj9e450nsl8270xvw3v8w6n72u03h8xrqsqq48dyp';
+    : defaultDemoAddress;
   const memoString = paymentMode === 'testnet' && liveSession
     ? liveSession.memo
-    : `CloakPay:${initialSessionId || 'sess_9e14a8f9c'}`;
+    : `cp_testnet_${sessionSuffix}`;
 
   // Spec-compliant ZIP-321 Base64url memo & URI (RFC 4648 §5 without '=' padding)
   const base64urlMemo = encodeZip321Memo(memoString);
@@ -126,7 +129,7 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
           setPaymentStatus('granted');
           setLiveConfirmations(data.payment.confirmations);
           setLiveTxid(data.payment.txid);
-          setStatusMessage(`Payment confirmed! ${data.payment.confirmations} confirmation(s). Decrypted memo verified.`);
+          setStatusMessage(`Payment confirmed! ${data.payment.confirmations} confirmation(s). Watch-only UFVK memo verified.`);
 
           // Confetti celebration
           confetti({
@@ -324,10 +327,10 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
                 : 'text-amber-900 bg-amber-100 border-amber-200'
             }`}>
               {scannerConnected
-                ? `LIVE SCANNER CONNECTED · ${requiredConfirmations} CONFIRM`
+                ? `LIVE TESTNET SCANNER · ${requiredConfirmations} CONFIRM`
                 : serverOnline
                   ? 'BACKEND ONLINE · SCANNER NOT READY'
-                  : 'SCANNER NOT CONNECTED'}
+                  : 'SIMULATION · NO REAL PAYMENT'}
             </span>
           </div>
         ) : (
@@ -415,10 +418,12 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
               </span>
               <div className="flex items-baseline gap-1.5 mt-1">
                 <span className="text-lg sm:text-xl font-bold text-slate-900 font-mono tabular-nums leading-none">
-                  {amountZEC} <span className={paymentMode === 'testnet' ? 'text-emerald-700' : 'text-amber-700'}>{paymentMode === 'testnet' ? 'TAZ' : 'ZEC'}</span>
+                  {amountZEC} <span className={paymentMode === 'testnet' ? 'text-emerald-700' : 'text-amber-700'}>TAZ</span>
                 </span>
                 <span className="text-[11px] text-slate-500 font-mono tabular-nums">
-                  {paymentMode === 'testnet' ? '(100,000 zatoshis • No real-world value)' : `(${usdValue} · 500,000 zatoshis)`}
+                  {paymentMode === 'testnet'
+                    ? '(100,000 zatoshis • Testnet — no real-world value)'
+                    : `(100,000 zatoshis · ${usdValue})`}
                 </span>
               </div>
             </div>
@@ -501,7 +506,7 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
                   Scan with a ZIP-321 wallet (Zashi, YWallet, Zingo!)
                 </p>
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  Pre-fills address, {amountZEC} {paymentMode === 'testnet' ? 'TAZ' : 'ZEC'}, and Base64url session memo
+                  Pre-fills address, {amountZEC} TAZ, and Base64url session memo
                 </p>
               </div>
 
@@ -518,7 +523,7 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
                 ) : (
                   <>
                     <Copy className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Copy ZIP-321 URI (zcash:u1...?memo=...)</span>
+                    <span>Copy ZIP-321 URI (zcash:utest1...?memo=...)</span>
                   </>
                 )}
               </button>
@@ -718,8 +723,8 @@ export default function PaywallModal({ isOpen, onClose, onPaymentSuccess, sessio
                   <Server className={`w-3.5 h-3.5 shrink-0 ${scannerConnected ? 'text-emerald-600' : 'text-amber-600'}`} />
                   <span className="text-[11px] text-slate-700 truncate">
                     {scannerConnected
-                      ? `Watch-only scanner active · ${requiredConfirmations} confirm required`
-                      : 'Scanner not ready — live Zingo CLI disabled; awaiting sidecar'}
+                      ? `Watch-only UFVK scanner active · ${requiredConfirmations} confirm required`
+                      : 'Standalone Testnet demo — awaiting local watch-only Rust sidecar'}
                   </span>
                 </div>
                 <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 font-mono ${
