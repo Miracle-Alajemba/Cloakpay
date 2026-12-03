@@ -154,7 +154,7 @@ export default function ProtocolFlow() {
             </h3>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed font-sans">
               The Rust/Zingo watch-only sidecar is designed to use a <strong>Unified Full Viewing Key (UFVK)</strong> to detect incoming Orchard transfers and decrypt session memos,
-              while holding zero spending keys or spending authority (spending keys remain isolated offline). An earlier standalone sidecar Mainnet sync test passed, while the Dec 3, 2026 integrated backend check reported <code className="font-mono text-xs bg-slate-100 px-1 py-0.5 rounded border border-slate-200 text-slate-800">scanner ready=false</code> and <code className="font-mono text-xs bg-slate-100 px-1 py-0.5 rounded border border-slate-200 text-slate-800">currentHeight=0</code>.
+              while holding zero spending keys or spending authority (spending keys remain isolated offline). Live Mainnet payment-to-unlock is still being tested.
             </p>
           </div>
 

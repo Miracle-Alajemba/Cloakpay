@@ -264,13 +264,21 @@ export default function CodeIntegration() {
 
         </div>
 
-        {/* Repository Implementation Status Note */}
+        {/* Package vs. Sidecar & Demo Scope Note */}
         <div className="max-w-4xl mx-auto mt-6 p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 font-sans leading-relaxed shadow-2xs space-y-1.5">
           <p>
-            <strong className="text-slate-900">Package vs. Sidecar:</strong> Installing <code className="font-mono text-[11px] text-slate-800">@cloakpay/express</code> alone does not run a Zcash scanner. Run <code className="font-mono text-[11px] text-slate-800">services/zcash-sidecar</code> separately for live watch-only scanning or pass a custom <code className="font-mono text-[11px] text-slate-800">verifier</code> callback to <code className="font-mono text-[11px] text-slate-800">cloakPayGate</code>.
+            <strong className="text-slate-900">Package vs. Sidecar:</strong> <code className="font-mono text-[11px] text-slate-800">@cloakpay/express</code> provides the middleware and store. Live payment verification requires the separately running Rust sidecar (<code className="font-mono text-[11px] text-slate-800">services/zcash-sidecar</code>) or a custom <code className="font-mono text-[11px] text-slate-800">verifier</code>. See the{' '}
+            <a
+              href="https://github.com/Miracle-Alajemba/Cloakpay#readme"
+              target="_blank"
+              rel="noreferrer"
+              className="text-emerald-700 hover:underline font-medium"
+            >
+              documentation
+            </a>.
           </p>
           <p>
-            <strong className="text-slate-900">Verification boundary:</strong> The hosted frontend runs a simulated Testnet UI demo and is not wired to a live Mainnet checkout. Verified components include the simulated Testnet UI demo, HTTP 402 ZIP-321 challenge issuance, <code className="font-mono text-[11px] text-slate-800">TursoSessionStore</code> session/replay persistence, an earlier standalone watch-only Rust sidecar Mainnet sync test (<code className="font-mono text-[11px] text-slate-800">zec.rocks:443</code>), and 148 automated unit/integration/E2E tests. In contrast, the Dec 3, 2026 integrated backend check returned <code className="font-mono text-[11px] text-slate-800">scanner ready=false</code> and <code className="font-mono text-[11px] text-slate-800">currentHeight=0</code>—do not assume the integrated backend is currently ready. Funded Mainnet payment-to-unlock remains unverified end-to-end.
+            The hosted demo is simulated and does not send real ZEC; live Mainnet payment-to-unlock is still being tested.
           </p>
         </div>
 
