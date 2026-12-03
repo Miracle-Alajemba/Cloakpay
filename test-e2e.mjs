@@ -288,8 +288,8 @@ console.log('\n\x1b[36m━━━ PART 7: Submission Documentation & Quickstart A
 
 const readmeMd = readFileSync('./README.md', 'utf-8');
 
-test('README.md features live demo link to https://cloakpay-zec.vercel.app', () => {
-  assert(readmeMd.includes('https://cloakpay-zec.vercel.app'), 'Live demo URL missing in README');
+test('README.md features live demo link to https://cloakpay-402.vercel.app/', () => {
+  assert(readmeMd.includes('https://cloakpay-402.vercel.app/'), 'Live demo URL missing in README');
 });
 
 test('README.md includes 3-step architecture flow and ASCII diagram', () => {
