@@ -504,6 +504,28 @@ fn compute_recovery_backoff(attempt: u32, base: Duration, max: Duration) -> Dura
     base.saturating_mul(factor).min(max)
 }
 
+/// Treats `MaybeRecoverableServer` and transient gRPC/stream drops misclassified by
+/// `pepper_sync` as `ServerUnavailable` (such as HTTP/2 `Internal error: unexpected EOF`)
+/// as retryable under bounded backoff, while keeping local/wallet/config/data errors fatal.
+fn is_recoverable_sync_failure(action: SyncRecoveryObservables, sanitized_desc: &str) -> bool {
+    match action {
+        SyncRecoveryObservables::MaybeRecoverableServer => true,
+        SyncRecoveryObservables::Abort => false,
+        SyncRecoveryObservables::ServerUnavailable => {
+            let lower = sanitized_desc.to_ascii_lowercase();
+            lower.contains("server request failed")
+                && (lower.contains("unexpected eof")
+                    || lower.contains("internal error")
+                    || lower.contains("unavailable")
+                    || lower.contains("connection reset")
+                    || lower.contains("broken pipe")
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("connection refused"))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_supervisor_with_backoff(
     config: SidecarServiceConfig,
@@ -556,8 +578,8 @@ async fn run_supervisor_with_backoff(
                 // Poll `sync_handle` even while `sync_mode()` is `Running`, because `zingolib`
                 // keeps `sync_mode == Running` after `pepper_sync::sync` exits until polled.
                 if let Some((action, desc)) = client.poll_sync_recovery() {
-                    error_msg = Some(sanitize_error_message(&desc, &secrets));
-                    if action == SyncRecoveryObservables::MaybeRecoverableServer
+                    let sanitized = sanitize_error_message(&desc, &secrets);
+                    if is_recoverable_sync_failure(action, &sanitized)
                         && !recovery_exhausted
                         && recovery_attempts < MAX_SYNC_RECOVERY_ATTEMPTS
                     {
@@ -567,12 +589,22 @@ async fn run_supervisor_with_backoff(
                                 recovery_base_backoff,
                                 recovery_max_backoff,
                             );
+                            tracing::warn!(
+                                attempt = recovery_attempts + 1,
+                                max_attempts = MAX_SYNC_RECOVERY_ATTEMPTS,
+                                delay_ms = delay.as_millis() as u64,
+                                "transient sync failure ({sanitized}); scheduling backoff retry"
+                            );
                             next_retry_at = Some(tokio::time::Instant::now() + delay);
                         }
                     } else {
+                        if !recovery_exhausted {
+                            tracing::error!("sync recovery stopped permanently: {sanitized}");
+                        }
                         recovery_exhausted = true;
                         next_retry_at = None;
                     }
+                    error_msg = Some(sanitized);
                 } else {
                     match client.sync_mode() {
                         SyncMode::NotRunning => {
@@ -590,22 +622,34 @@ async fn run_supervisor_with_backoff(
                                             sync_is_running = true;
                                         }
                                         Err(err) => {
-                                            error_msg = Some(format_error_chain(&err, &secrets));
+                                            let sanitized = format_error_chain(&err, &secrets);
                                             if recovery_attempts < MAX_SYNC_RECOVERY_ATTEMPTS {
                                                 let delay = compute_recovery_backoff(
                                                     recovery_attempts,
                                                     recovery_base_backoff,
                                                     recovery_max_backoff,
                                                 );
+                                                tracing::warn!(
+                                                    attempt = recovery_attempts,
+                                                    max_attempts = MAX_SYNC_RECOVERY_ATTEMPTS,
+                                                    delay_ms = delay.as_millis() as u64,
+                                                    "sync restart failed ({sanitized}); scheduling backoff retry"
+                                                );
                                                 next_retry_at =
                                                     Some(tokio::time::Instant::now() + delay);
                                             } else {
+                                                tracing::error!(
+                                                    "sync recovery exhausted after {recovery_attempts} attempts: {sanitized}"
+                                                );
                                                 recovery_exhausted = true;
                                             }
+                                            error_msg = Some(sanitized);
                                         }
                                     }
                                 }
-                            } else if next_retry_at.is_none() {
+                            } else if !recovery_exhausted && next_retry_at.is_none() {
+                                tracing::error!("continuous sync task stopped unexpectedly");
+                                recovery_exhausted = true;
                                 error_msg =
                                     Some("continuous sync task stopped unexpectedly".to_string());
                             }
@@ -994,11 +1038,23 @@ mod tests {
             client.sync().await.unwrap();
         }
 
-        // Wait long enough for MAX_SYNC_RECOVERY_ATTEMPTS (20+40+80+80+80 = 300ms) to exhaust.
-        tokio::time::sleep(Duration::from_millis(750)).await;
+        // Wait long enough for MAX_SYNC_RECOVERY_ATTEMPTS (20+40+80+80+80 = 300ms) to exhaust,
+        // plus extra supervisor ticks to verify the real error is NOT overwritten by generic text.
+        tokio::time::sleep(Duration::from_millis(900)).await;
         let h = service.health_snapshot().await;
         assert!(!h.ready);
-        assert!(h.sync_error.is_some());
+        let err_msg = h.sync_error.as_deref().expect("sync_error must be present");
+        assert_ne!(err_msg, "continuous sync task stopped unexpectedly");
+        assert!(
+            err_msg.contains("server error") || err_msg.contains("Connection refused"),
+            "expected preserved real sync error across ticks, got: {err_msg}"
+        );
+
+        // Wait additional supervisor ticks and confirm the preserved error remains intact.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let h2 = service.health_snapshot().await;
+        assert!(!h2.ready);
+        assert_eq!(h2.sync_error.as_deref(), Some(err_msg));
 
         {
             let mut guard = service.client.lock().await;
@@ -1026,5 +1082,137 @@ mod tests {
         let lock_after = WalletDirLock::acquire(wallet_dir.path())
             .expect("lock released cleanly after exhausted recovery shutdown");
         drop(lock_after);
+    }
+
+    #[tokio::test]
+    async fn clean_unexpected_sync_exit_reports_message_and_stays_unready() {
+        let net = MockNet::launch().await;
+        net.chain.write().await.mine_empty_blocks(2);
+        let wallet_dir = tempfile::tempdir().unwrap();
+        let cfg = test_service_config(&net, wallet_dir.path(), Duration::from_secs(30));
+
+        let service = SidecarService::start_with_config_and_backoff(
+            cfg,
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !service.health_snapshot().await.ready {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("service became ready initially");
+
+        // Stop sync cleanly without going through SidecarService::shutdown() so
+        // poll_sync_recovery() returns None while SyncMode is NotRunning.
+        {
+            let mut guard = service.client.lock().await;
+            let client = guard.as_mut().unwrap();
+            client.stop_sync().unwrap();
+            client.await_sync().await.unwrap();
+            assert_eq!(client.sync_mode(), SyncMode::NotRunning);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let h = service.health_snapshot().await;
+                if !h.ready
+                    && h.sync_error.as_deref() == Some("continuous sync task stopped unexpectedly")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("unexpected clean exit reported and stayed unready");
+
+        service.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn is_recoverable_sync_failure_classifies_unexpected_eof_as_retryable_and_fatal_as_non_recoverable()
+    {
+        // Exact upstream error string observed on zec.rocks:443 mid-sync drop:
+        let eof_msg = "server error: server request failed: code: 'Internal error', message: \"unexpected EOF\"";
+        assert!(is_recoverable_sync_failure(
+            SyncRecoveryObservables::ServerUnavailable,
+            eof_msg
+        ));
+
+        for transient in [
+            "server error: server request failed: code: 'Unavailable', message: \"upstream reset\"",
+            "server error: server request failed: connection reset by peer",
+            "server error: server request failed: request timed out",
+        ] {
+            assert!(
+                is_recoverable_sync_failure(SyncRecoveryObservables::ServerUnavailable, transient),
+                "expected retryable for {transient}"
+            );
+        }
+
+        // Non-transient ServerUnavailable or local/Abort errors must NOT retry:
+        for fatal in [
+            "server error: invalid frontier",
+            "server error: chain verification error",
+            "server error: tree state not served",
+            "indexer chain mismatch: expected \"main\", got \"test\"",
+        ] {
+            assert!(
+                !is_recoverable_sync_failure(SyncRecoveryObservables::ServerUnavailable, fatal),
+                "expected non-retryable for {fatal}"
+            );
+        }
+
+        assert!(!is_recoverable_sync_failure(
+            SyncRecoveryObservables::Abort,
+            eof_msg
+        ));
+    }
+
+    #[tokio::test]
+    async fn abort_sync_failure_stops_immediately_without_retrying() {
+        // MockNet at genesis height 0 causes pepper_sync to return ServerError::GenesisBlockOnly,
+        // which maps to SyncRecoveryObservables::Abort and must stop immediately on attempt 0.
+        let net = MockNet::launch().await;
+        let wallet_dir = tempfile::tempdir().unwrap();
+        let cfg = test_service_config(&net, wallet_dir.path(), Duration::from_secs(30));
+
+        let service = SidecarService::start_with_config_and_backoff(
+            cfg,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let h = service.health_snapshot().await;
+                if !h.ready && h.sync_error.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Abort sync error reported immediately");
+
+        // Wait well past backoff window and verify it stayed NotRunning and preserved error.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let h = service.health_snapshot().await;
+        assert!(!h.ready);
+        let err_msg = h.sync_error.as_deref().unwrap();
+        assert_ne!(err_msg, "continuous sync task stopped unexpectedly");
+
+        {
+            let guard = service.client.lock().await;
+            assert_eq!(guard.as_ref().unwrap().sync_mode(), SyncMode::NotRunning);
+        }
+        let _ = service.shutdown().await;
     }
 }
