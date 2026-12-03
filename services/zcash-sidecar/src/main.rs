@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
-use cloakpay_zcash_sidecar::error::{SidecarError, sanitize_error_message};
+use cloakpay_zcash_sidecar::error::{SidecarError, format_error_chain};
 use cloakpay_zcash_sidecar::http::build_router;
 use cloakpay_zcash_sidecar::secrets::SidecarServiceConfig;
 use cloakpay_zcash_sidecar::service::SidecarService;
@@ -53,14 +53,18 @@ async fn main() -> ExitCode {
     let config = match SidecarServiceConfig::from_env_mainnet() {
         Ok(cfg) => cfg,
         Err(err) => {
-            error!("configuration error: {err}");
+            let msg = format_error_chain(&err, &[]);
+            error!("configuration error: {msg}");
             return ExitCode::FAILURE;
         }
     };
 
+    let wallet_dir_redacted = config.wallet_dir.to_string_lossy().into_owned();
     let secrets = [
         config.ufvk.expose().to_string(),
         config.bearer_token.expose().to_string(),
+        config.merchant_address.clone(),
+        wallet_dir_redacted,
     ];
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let bind_addr = config.bind_addr.clone();
@@ -68,7 +72,7 @@ async fn main() -> ExitCode {
     let service = match SidecarService::start_mainnet(config).await {
         Ok(svc) => svc,
         Err(err) => {
-            let msg = sanitize_error_message(&err.to_string(), &secret_refs);
+            let msg = format_error_chain(&err, &secret_refs);
             error!("startup failed closed: {msg}");
             return ExitCode::FAILURE;
         }
@@ -90,13 +94,13 @@ async fn main() -> ExitCode {
         .with_graceful_shutdown(shutdown_signal())
         .await
     {
-        let msg = sanitize_error_message(&err.to_string(), &secret_refs);
+        let msg = format_error_chain(&err, &secret_refs);
         error!("HTTP server exited with error: {msg}");
     }
 
     info!("Shutting down sync engine and flushing wallet state...");
     if let Err(err) = service.shutdown().await {
-        let msg = sanitize_error_message(&err.to_string(), &secret_refs);
+        let msg = format_error_chain(&err, &secret_refs);
         error!("graceful shutdown error: {msg}");
         return ExitCode::FAILURE;
     }

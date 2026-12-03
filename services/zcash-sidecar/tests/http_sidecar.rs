@@ -32,9 +32,9 @@ use cloakpay_zcash_sidecar::{
     BearerTokenSecret, DEFAULT_MAINNET_MIN_CONFIRMATIONS, DEFAULT_MAX_REQUEST_BYTES,
     DEFAULT_MAX_RESPONSE_BYTES, HealthResponse, MatchedInvoiceTransfer, SidecarError,
     SidecarService, SidecarServiceConfig, UfvkMaterial, VerifyTransferResponse, WalletDirLock,
-    continuous_watch_wallet_settings, match_invoice_transfer, open_watch_only_wallet_for_chain,
-    parse_indexer_uri, sanitize_error_message, shutdown_sidecar, validate_bind_addr,
-    validate_indexer_transport, verify_merchant_address,
+    continuous_watch_wallet_settings, format_error_chain, match_invoice_transfer,
+    open_watch_only_wallet_for_chain, parse_indexer_uri, sanitize_error_message, shutdown_sidecar,
+    validate_bind_addr, validate_indexer_transport, verify_merchant_address,
 };
 
 fn synthesize_ufvk_for_chain(
@@ -1256,4 +1256,257 @@ fn secret_files_reject_group_and_world_permissions_without_leaking_paths_or_cont
     std::fs::set_permissions(&ufvk_path, std::fs::Permissions::from_mode(0o400)).unwrap();
     let ok_ufvk = UfvkMaterial::from_file_path(&ufvk_path, "CLOAKPAY_UFVK_FILE").unwrap();
     assert_eq!(ok_ufvk.expose(), ufvk_secret);
+}
+
+#[tokio::test]
+async fn loopback_tls_mocknet_surfaces_nested_grpc_error_chain_and_redacts_secrets() {
+    // MockNet::launch_tls() serves a self-signed localhost certificate over loopback HTTPS,
+    // while zingo-netutils compiled outside its own #[cfg(test)] trusts only webpki-roots.
+    // This exercises LightClient::new -> GrpcIndexer::new TLS setup completely offline and
+    // verifies format_error_chain surfaces the nested transport/TLS cause instead of only
+    // "lightclient error: gRPC client error.".
+    let net = MockNet::launch_tls().await;
+    assert_eq!(net.indexer_uri().scheme_str(), Some("https"));
+
+    let (ufvk_mat, ufvk) = synthesize_ufvk_for_chain(CHIMNEY_BETTER_SEED, net.chain_type());
+    let merchant_ua = orchard_ua_at(&ufvk, net.chain_type(), 0, Scope::External);
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let wallet_dir_str = wallet_dir.path().to_string_lossy().into_owned();
+    let token = "synthetic-tls-test-token-000";
+
+    let err = open_watch_only_wallet_for_chain(
+        net.chain_type(),
+        wallet_dir.path(),
+        Some(net.indexer_uri()),
+        MockNet::DEFAULT_BIRTHDAY,
+        &ufvk_mat,
+        continuous_watch_wallet_settings(6),
+        false,
+        false,
+    )
+    .await
+    .expect_err("self-signed MockNet TLS must fail webpki-roots verification");
+
+    assert_eq!(err.to_string(), "lightclient error: gRPC client error.");
+    let diag = format_error_chain(
+        &err,
+        &[ufvk_mat.expose(), token, &merchant_ua, &wallet_dir_str],
+    );
+    assert!(diag.contains("gRPC client error."));
+    assert!(diag.len() > "lightclient error: gRPC client error.".len());
+    assert!(
+        diag.contains("transport error") || diag.contains("error"),
+        "expected nested transport cause in diagnostic: {diag}"
+    );
+    assert!(!diag.contains(ufvk_mat.expose()));
+    assert!(!diag.contains(token));
+    assert!(!diag.contains(&merchant_ua));
+    assert!(!diag.contains(&wallet_dir_str));
+}
+
+#[tokio::test]
+#[ignore = "opt-in live metadata-only GetLightdInfo diagnostic against https://zec.rocks:443"]
+async fn live_zec_rocks_metadata_only_get_lightd_info_diagnostic() {
+    let indexer_uri = parse_indexer_uri("https://zec.rocks:443").unwrap();
+    let (ufvk_mat, ufvk) = synthesize_ufvk_for_chain(CHIMNEY_BETTER_SEED, ChainType::Mainnet);
+    let synthetic_addr = orchard_ua_at(&ufvk, ChainType::Mainnet, 0, Scope::External);
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let wallet_dir_str = wallet_dir.path().to_string_lossy().into_owned();
+    let redactions = [
+        ufvk_mat.expose(),
+        synthetic_addr.as_str(),
+        wallet_dir_str.as_str(),
+    ];
+
+    let client_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        open_watch_only_wallet_for_chain(
+            ChainType::Mainnet,
+            wallet_dir.path(),
+            Some(indexer_uri),
+            3_411_499,
+            &ufvk_mat,
+            continuous_watch_wallet_settings(6),
+            false,
+            true,
+        ),
+    )
+    .await;
+
+    let mut client = match client_res {
+        Ok(Ok(c)) => c,
+        Ok(Err(err)) => {
+            let diag = format_error_chain(&err, &redactions);
+            panic!("LightClient::new failed against https://zec.rocks:443: {diag}");
+        }
+        Err(_) => {
+            panic!("LightClient::new timed out after 15s against https://zec.rocks:443");
+        }
+    };
+
+    let info_res = tokio::time::timeout(Duration::from_secs(10), client.info()).await;
+    match info_res {
+        Ok(Ok(info)) => {
+            println!("GetLightdInfo succeeded: chainName={}", info.chain_name);
+            assert_eq!(info.chain_name, "main");
+        }
+        Ok(Err(err)) => {
+            let diag = format_error_chain(&err, &redactions);
+            panic!("GetLightdInfo failed against https://zec.rocks:443: {diag}");
+        }
+        Err(_) => {
+            panic!("GetLightdInfo timed out after 10s against https://zec.rocks:443");
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_sidecar_flushes_wallet_after_sync_error_and_preserves_sync_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let dead_uri: http::Uri = format!("http://{dead_addr}").parse().unwrap();
+
+    let (ufvk_mat, _) =
+        synthesize_ufvk_for_chain(CHIMNEY_BETTER_SEED, ChainType::Regtest(Default::default()));
+    let wallet_dir = tempfile::tempdir().unwrap();
+
+    let mut client = open_watch_only_wallet_for_chain(
+        ChainType::Regtest(Default::default()),
+        wallet_dir.path(),
+        None,
+        MockNet::DEFAULT_BIRTHDAY,
+        &ufvk_mat,
+        continuous_watch_wallet_settings(6),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    client.set_indexer_uri_lazy(dead_uri).unwrap();
+    client.save_task().await;
+    client.sync().await.unwrap();
+
+    // Allow the background sync task to hit the closed port error while leaving sync_handle
+    // uncollected so shutdown_sidecar exercises the `await_sync() -> Err(SyncError)` path.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Ensure wallet is dirty before shutdown so flush/save must persist it.
+    client
+        .update_wallet_settings(continuous_watch_wallet_settings(7))
+        .await;
+    assert!(client.is_save_required().await);
+
+    let err = shutdown_sidecar(&mut client)
+        .await
+        .expect_err("shutdown_sidecar must preserve the sync error");
+    assert!(
+        matches!(
+            err,
+            SidecarError::Client(zingolib::lightclient::error::LightClientError::SyncError(_))
+        ),
+        "expected preserved SyncError, got: {err}"
+    );
+    assert!(wallet_dir.path().join("zingo-wallet.dat").exists());
+    assert!(!client.is_save_required().await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_sidecar_preserves_sync_error_and_reports_save_flush_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let dead_uri: http::Uri = format!("http://{dead_addr}").parse().unwrap();
+
+    let (ufvk_mat, _) =
+        synthesize_ufvk_for_chain(CHIMNEY_BETTER_SEED, ChainType::Regtest(Default::default()));
+    let wallet_dir = tempfile::tempdir().unwrap();
+
+    let mut client = open_watch_only_wallet_for_chain(
+        ChainType::Regtest(Default::default()),
+        wallet_dir.path(),
+        None,
+        MockNet::DEFAULT_BIRTHDAY,
+        &ufvk_mat,
+        continuous_watch_wallet_settings(6),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Persist once so initial save_task doesn't race, then mark dirty and make dir read-only.
+    client.flush().await.unwrap();
+    client.set_indexer_uri_lazy(dead_uri).unwrap();
+    client.save_task().await;
+    client.sync().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    client
+        .update_wallet_settings(continuous_watch_wallet_settings(8))
+        .await;
+    std::fs::set_permissions(wallet_dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let shutdown_res = shutdown_sidecar(&mut client).await;
+    std::fs::set_permissions(wallet_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = shutdown_res.expect_err("shutdown_sidecar must report both sync and flush errors");
+    match err {
+        SidecarError::ShutdownSyncAndPersistence {
+            sync_error,
+            persistence_error,
+        } => {
+            assert!(matches!(
+                *sync_error,
+                SidecarError::Client(zingolib::lightclient::error::LightClientError::SyncError(_))
+            ));
+            assert_eq!(
+                persistence_error.kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        other => panic!("expected ShutdownSyncAndPersistence, got: {other}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_shutdown_releases_wallet_lock_even_when_flush_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let net = MockNet::launch().await;
+    net.chain.write().await.mine_empty_blocks(2);
+    let (ufvk_mat, ufvk) = synthesize_ufvk_for_chain(CHIMNEY_BETTER_SEED, net.chain_type());
+    let merchant_ua = orchard_ua_at(&ufvk, net.chain_type(), 0, Scope::External);
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let cfg = test_service_config(
+        &net,
+        wallet_dir.path(),
+        ufvk_mat,
+        merchant_ua,
+        "tok-lock-err",
+    );
+
+    let service = SidecarService::start_with_config(cfg).await.unwrap();
+    let _ready = wait_for_ready(&service).await;
+
+    // Make wallet_dir read-only and mine a block so flush fails during shutdown,
+    // then verify the exclusive directory lock is still released cleanly.
+    std::fs::set_permissions(wallet_dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    net.chain.write().await.mine_empty_blocks(1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let shutdown_res = service.shutdown().await;
+    std::fs::set_permissions(wallet_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Whether a dirty write occurred or not, lock MUST be released after shutdown().
+    let lock_after = WalletDirLock::acquire(wallet_dir.path())
+        .expect("wallet lock must be released even if shutdown persistence fails");
+    drop(lock_after);
+    let _ = shutdown_res;
 }

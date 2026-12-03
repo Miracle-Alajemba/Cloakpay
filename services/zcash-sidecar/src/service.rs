@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use pepper_sync::error::SyncRecoveryObservables;
 use pepper_sync::sync::ScanPriority;
 use pepper_sync::wallet::SyncMode;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use zingolib::config::ChainType;
 use zingolib::lightclient::LightClient;
 use zingolib::wallet::LightWallet;
 
-use crate::error::{SidecarError, sanitize_error_message};
+use crate::error::{SidecarError, format_error_chain, sanitize_error_message};
 use crate::lock::WalletDirLock;
 use crate::secrets::{MAX_ZEC_ZATOSHIS, SidecarServiceConfig, validate_bind_addr};
 use crate::wallet::{
@@ -89,7 +90,8 @@ pub struct ServiceApiError {
 use thiserror::Error;
 
 impl ServiceApiError {
-    fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             status: http::StatusCode::BAD_REQUEST,
             code,
@@ -97,7 +99,8 @@ impl ServiceApiError {
         }
     }
 
-    fn unavailable(code: &'static str, msg: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn unavailable(code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             status: http::StatusCode::SERVICE_UNAVAILABLE,
             code,
@@ -131,6 +134,15 @@ impl SidecarService {
     /// check, continuous sync loop, background save task, and health supervisor.
     pub async fn start_with_config(
         config: SidecarServiceConfig,
+    ) -> Result<Arc<Self>, SidecarError> {
+        Self::start_with_config_and_backoff(config, INITIAL_RECOVERY_BACKOFF, MAX_RECOVERY_BACKOFF)
+            .await
+    }
+
+    async fn start_with_config_and_backoff(
+        config: SidecarServiceConfig,
+        recovery_base_backoff: Duration,
+        recovery_max_backoff: Duration,
     ) -> Result<Arc<Self>, SidecarError> {
         if config.enforce_mainnet && config.chain_type != ChainType::Mainnet {
             return Err(SidecarError::MainnetRequired(config.chain_type));
@@ -202,8 +214,15 @@ impl SidecarService {
             supervisor_handle: Mutex::new(None),
         });
 
-        let handle = tokio::spawn(run_supervisor(
-            config, wallet, client_arc, health, sync_rx, stop_rx,
+        let handle = tokio::spawn(run_supervisor_with_backoff(
+            config,
+            wallet,
+            client_arc,
+            health,
+            sync_rx,
+            stop_rx,
+            recovery_base_backoff,
+            recovery_max_backoff,
         ));
         *service.supervisor_handle.lock().await = Some(handle);
 
@@ -475,16 +494,35 @@ impl SidecarService {
     }
 }
 
-async fn run_supervisor(
+const MAX_SYNC_RECOVERY_ATTEMPTS: u32 = 5;
+const INITIAL_RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(60);
+
+fn compute_recovery_backoff(attempt: u32, base: Duration, max: Duration) -> Duration {
+    let shift = attempt.min(10);
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(max)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_supervisor_with_backoff(
     config: SidecarServiceConfig,
     wallet: Arc<RwLock<LightWallet>>,
     client_arc: Arc<Mutex<Option<LightClient>>>,
     health: Arc<RwLock<RuntimeHealthState>>,
     mut sync_rx: watch::Receiver<Option<pepper_sync::sync::SyncStatus>>,
     mut stop_rx: watch::Receiver<bool>,
+    recovery_base_backoff: Duration,
+    recovery_max_backoff: Duration,
 ) {
     let expected_chain = expected_lightd_chain_name(config.chain_type);
-    let secrets = [config.ufvk.expose(), config.bearer_token.expose()];
+    let wallet_dir_redacted = config.wallet_dir.to_string_lossy().into_owned();
+    let secrets = [
+        config.ufvk.expose(),
+        config.bearer_token.expose(),
+        config.merchant_address.as_str(),
+        wallet_dir_redacted.as_str(),
+    ];
     let mut ticker =
         tokio::time::interval(config.health_poll_interval.min(Duration::from_millis(500)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -492,58 +530,114 @@ async fn run_supervisor(
     // Each `LightClient::sync()` starts with a fresh `watch::channel(None)`, so `is_some()` at
     // supervisor entry proves this sync session already emitted at least one `SyncStatus`.
     let mut sync_event_observed = sync_rx.borrow().is_some();
+    let mut sync_rx_closed = false;
+    let mut recovery_attempts: u32 = 0;
+    let mut next_retry_at: Option<tokio::time::Instant> = None;
+    let mut recovery_exhausted = false;
 
     loop {
         if *stop_rx.borrow() {
             break;
         }
 
-        if sync_rx.has_changed().unwrap_or(false) {
+        if !sync_rx_closed && sync_rx.has_changed().unwrap_or(false) {
             let _ = sync_rx.borrow_and_update();
             sync_event_observed = true;
         }
 
         let mut error_msg: Option<String> = None;
         let mut sync_is_running = false;
+        let retry_due =
+            next_retry_at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
 
         {
             let mut guard = client_arc.lock().await;
             if let Some(client) = guard.as_mut() {
-                match client.sync_mode() {
-                    SyncMode::NotRunning => {
-                        if let Some((_action, desc)) = client.poll_sync_recovery() {
-                            error_msg = Some(sanitize_error_message(&desc, &secrets));
-                        } else {
-                            error_msg =
-                                Some("continuous sync task stopped unexpectedly".to_string());
+                // Poll `sync_handle` even while `sync_mode()` is `Running`, because `zingolib`
+                // keeps `sync_mode == Running` after `pepper_sync::sync` exits until polled.
+                if let Some((action, desc)) = client.poll_sync_recovery() {
+                    error_msg = Some(sanitize_error_message(&desc, &secrets));
+                    if action == SyncRecoveryObservables::MaybeRecoverableServer
+                        && !recovery_exhausted
+                        && recovery_attempts < MAX_SYNC_RECOVERY_ATTEMPTS
+                    {
+                        if next_retry_at.is_none() {
+                            let delay = compute_recovery_backoff(
+                                recovery_attempts,
+                                recovery_base_backoff,
+                                recovery_max_backoff,
+                            );
+                            next_retry_at = Some(tokio::time::Instant::now() + delay);
                         }
+                    } else {
+                        recovery_exhausted = true;
+                        next_retry_at = None;
                     }
-                    SyncMode::Paused => {
-                        error_msg = Some("continuous sync task is paused".to_string());
-                    }
-                    SyncMode::Shutdown => {
-                        error_msg = Some("continuous sync task is shutting down".to_string());
-                    }
-                    SyncMode::Running => {
-                        sync_is_running = true;
-                        if last_info_check.elapsed() >= config.info_refresh_interval {
-                            match tokio::time::timeout(config.request_timeout, client.info()).await
-                            {
-                                Ok(Ok(info)) if info.chain_name == expected_chain => {
-                                    last_info_check = Instant::now();
+                } else {
+                    match client.sync_mode() {
+                        SyncMode::NotRunning => {
+                            if retry_due && !recovery_exhausted {
+                                next_retry_at = None;
+                                if recovery_attempts >= MAX_SYNC_RECOVERY_ATTEMPTS {
+                                    recovery_exhausted = true;
+                                } else {
+                                    recovery_attempts += 1;
+                                    match client.sync().await {
+                                        Ok(()) => {
+                                            sync_rx = client.subscribe_sync_status();
+                                            sync_rx_closed = false;
+                                            sync_event_observed = sync_rx.borrow().is_some();
+                                            sync_is_running = true;
+                                        }
+                                        Err(err) => {
+                                            error_msg = Some(format_error_chain(&err, &secrets));
+                                            if recovery_attempts < MAX_SYNC_RECOVERY_ATTEMPTS {
+                                                let delay = compute_recovery_backoff(
+                                                    recovery_attempts,
+                                                    recovery_base_backoff,
+                                                    recovery_max_backoff,
+                                                );
+                                                next_retry_at =
+                                                    Some(tokio::time::Instant::now() + delay);
+                                            } else {
+                                                recovery_exhausted = true;
+                                            }
+                                        }
+                                    }
                                 }
-                                Ok(Ok(info)) => {
-                                    error_msg = Some(format!(
-                                        "indexer chain mismatch: expected \"{expected_chain}\", got \"{}\"",
-                                        info.chain_name
-                                    ));
-                                }
-                                Ok(Err(err)) => {
-                                    error_msg =
-                                        Some(sanitize_error_message(&err.to_string(), &secrets));
-                                }
-                                Err(_) => {
-                                    error_msg = Some("indexer health check timed out".to_string());
+                            } else if next_retry_at.is_none() {
+                                error_msg =
+                                    Some("continuous sync task stopped unexpectedly".to_string());
+                            }
+                        }
+                        SyncMode::Paused => {
+                            error_msg = Some("continuous sync task is paused".to_string());
+                        }
+                        SyncMode::Shutdown => {
+                            error_msg = Some("continuous sync task is shutting down".to_string());
+                        }
+                        SyncMode::Running => {
+                            sync_is_running = true;
+                            if last_info_check.elapsed() >= config.info_refresh_interval {
+                                match tokio::time::timeout(config.request_timeout, client.info())
+                                    .await
+                                {
+                                    Ok(Ok(info)) if info.chain_name == expected_chain => {
+                                        last_info_check = Instant::now();
+                                    }
+                                    Ok(Ok(info)) => {
+                                        error_msg = Some(format!(
+                                            "indexer chain mismatch: expected \"{expected_chain}\", got \"{}\"",
+                                            info.chain_name
+                                        ));
+                                    }
+                                    Ok(Err(err)) => {
+                                        error_msg = Some(format_error_chain(&err, &secrets));
+                                    }
+                                    Err(_) => {
+                                        error_msg =
+                                            Some("indexer health check timed out".to_string());
+                                    }
                                 }
                             }
                         }
@@ -569,6 +663,9 @@ async fn run_supervisor(
                 .is_some_and(pepper_sync::sync::SyncStatus::is_complete);
 
             if caught_up && status_complete {
+                recovery_attempts = 0;
+                next_retry_at = None;
+                recovery_exhausted = false;
                 let mut h = health.write().await;
                 h.initial_sync_completed = true;
                 h.last_synced_at = Some(Utc::now());
@@ -580,18 +677,25 @@ async fn run_supervisor(
             _ = stop_rx.changed() => {
                 break;
             }
-            changed = sync_rx.changed() => {
+            changed = sync_rx.changed(), if !sync_rx_closed => {
                 match changed {
                     Ok(()) => {
                         sync_event_observed = true;
                     }
                     Err(_) => {
-                        let mut h = health.write().await;
-                        h.sync_error = Some("sync status stream closed unexpectedly".to_string());
-                        break;
+                        // Sync session dropped its progress sender (e.g. transient SyncError).
+                        // Keep supervisor alive so the next loop tick polls recovery / backoff.
+                        sync_rx_closed = true;
                     }
                 }
             }
+            _ = async {
+                if let Some(deadline) = next_retry_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             _ = ticker.tick() => {}
         }
     }
@@ -725,5 +829,202 @@ mod tests {
             let _ = guard.as_ref().unwrap().resume_sync();
         }
         service.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn recovery_backoff_doubles_and_caps() {
+        let base = Duration::from_secs(2);
+        let max = Duration::from_secs(60);
+        assert_eq!(
+            compute_recovery_backoff(0, base, max),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_recovery_backoff(1, base, max),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            compute_recovery_backoff(2, base, max),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            compute_recovery_backoff(3, base, max),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            compute_recovery_backoff(4, base, max),
+            Duration::from_secs(32)
+        );
+        assert_eq!(
+            compute_recovery_backoff(5, base, max),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            compute_recovery_backoff(99, base, max),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_sync_failure_recovers_with_backoff_without_overwriting_wallet_state_and_reaches_ready()
+     {
+        let net = MockNet::launch().await;
+        net.chain.write().await.mine_empty_blocks(3);
+        let wallet_dir = tempfile::tempdir().unwrap();
+        let cfg = test_service_config(&net, wallet_dir.path(), Duration::from_secs(30));
+
+        let service = SidecarService::start_with_config_and_backoff(
+            cfg,
+            Duration::from_millis(250),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !service.health_snapshot().await.ready {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("service became ready initially at height 3");
+        assert_eq!(service.health_snapshot().await.current_height, 3);
+
+        // Mine block 4, then force a transient gRPC connection drop via a closed loopback port.
+        net.chain.write().await.mine_empty_blocks(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_uri: http::Uri = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        drop(listener);
+
+        {
+            let mut guard = service.client.lock().await;
+            let client = guard.as_mut().unwrap();
+            client.stop_sync().unwrap();
+            client.await_sync().await.unwrap();
+            client.set_indexer_uri_lazy(dead_uri).unwrap();
+            client.sync().await.unwrap();
+        }
+
+        // Wait for supervisor to observe the transient failure and mark readiness false.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let h = service.health_snapshot().await;
+                if !h.ready && h.sync_error.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("transient failure set ready=false and syncError");
+
+        // Verify previously scanned wallet progress (blocks 1..=3) is preserved, not overwritten.
+        {
+            let w = service.wallet.read().await;
+            assert_eq!(
+                w.sync_state.highest_scanned_height().map(u32::from),
+                Some(3)
+            );
+        }
+
+        // Restore live MockNet URI; backoff retry must resume sync cleanly without concurrent tasks
+        // and reach ready=true at height 4.
+        {
+            let mut guard = service.client.lock().await;
+            let client = guard.as_mut().unwrap();
+            client.set_indexer_uri_lazy(net.indexer_uri()).unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let h = service.health_snapshot().await;
+                if h.ready && h.sync_error.is_none() && h.current_height >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("bounded backoff recovery reached ready=true at height 4");
+
+        service.shutdown().await.unwrap();
+        assert!(wallet_dir.path().join("zingo-wallet.dat").exists());
+        let lock_after = WalletDirLock::acquire(wallet_dir.path())
+            .expect("lock released cleanly after recovery shutdown");
+        drop(lock_after);
+    }
+
+    #[tokio::test]
+    async fn repeated_sync_failures_exhaust_backoff_stay_unready_and_shutdown_cleanly() {
+        let net = MockNet::launch().await;
+        net.chain.write().await.mine_empty_blocks(2);
+        let wallet_dir = tempfile::tempdir().unwrap();
+        let cfg = test_service_config(&net, wallet_dir.path(), Duration::from_secs(30));
+
+        let service = SidecarService::start_with_config_and_backoff(
+            cfg,
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !service.health_snapshot().await.ready {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("service became ready initially");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_uri: http::Uri = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        drop(listener);
+
+        {
+            let mut guard = service.client.lock().await;
+            let client = guard.as_mut().unwrap();
+            client.stop_sync().unwrap();
+            client.await_sync().await.unwrap();
+            client.set_indexer_uri_lazy(dead_uri).unwrap();
+            client.sync().await.unwrap();
+        }
+
+        // Wait long enough for MAX_SYNC_RECOVERY_ATTEMPTS (20+40+80+80+80 = 300ms) to exhaust.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let h = service.health_snapshot().await;
+        assert!(!h.ready);
+        assert!(h.sync_error.is_some());
+
+        {
+            let mut guard = service.client.lock().await;
+            let client = guard.as_mut().unwrap();
+            assert_eq!(client.sync_mode(), SyncMode::NotRunning);
+            client
+                .update_wallet_settings(continuous_watch_wallet_settings(8))
+                .await;
+            assert!(client.is_save_required().await);
+        }
+
+        // Graceful shutdown still saves dirty wallet state and releases lock.
+        let shutdown_res = service.shutdown().await;
+        assert!(
+            shutdown_res.is_ok()
+                || matches!(
+                    shutdown_res,
+                    Err(SidecarError::Client(
+                        zingolib::lightclient::error::LightClientError::SyncError(_)
+                    ))
+                ),
+            "unexpected shutdown result: {shutdown_res:?}"
+        );
+        assert!(wallet_dir.path().join("zingo-wallet.dat").exists());
+        let lock_after = WalletDirLock::acquire(wallet_dir.path())
+            .expect("lock released cleanly after exhausted recovery shutdown");
+        drop(lock_after);
     }
 }

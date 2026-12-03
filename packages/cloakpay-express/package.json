@@ -50,6 +50,6 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "node test/middleware.test.mjs"
+    "test": "node test/middleware.test.mjs && node test/sidecar-gate-e2e.test.mjs"
   }
 }

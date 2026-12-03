@@ -815,27 +815,56 @@ pub fn match_invoice_transfer(
 }
 
 /// Gracefully stops any active continuous sync loop, drains the background save task, and flushes
-/// pending wallet state atomically to disk.
+/// pending wallet state atomically to disk—even if `await_sync()` returns a sync error.
 pub async fn shutdown_sidecar(client: &mut LightClient) -> Result<(), SidecarError> {
-    match client.stop_sync() {
-        Ok(()) => {
-            if let Err(err) = client.await_sync().await
-                && !matches!(err, LightClientError::SyncNotRunning)
-            {
-                return Err(SidecarError::Client(err));
+    let sync_err: Option<SidecarError> = match client.stop_sync() {
+        Ok(()) => match client.await_sync().await {
+            Ok(_) | Err(LightClientError::SyncNotRunning) => None,
+            Err(err) => Some(SidecarError::Client(err)),
+        },
+        Err(SyncModeError::SyncNotRunning) => match client.poll_sync() {
+            zingolib::data::PollReport::Ready(Err(err)) => {
+                Some(SidecarError::Client(LightClientError::SyncError(err)))
             }
-        }
-        Err(SyncModeError::SyncNotRunning) => {
-            let _ = client.poll_sync();
-        }
-        Err(err) => return Err(SidecarError::SyncMode(err)),
-    }
+            zingolib::data::PollReport::Panicked(text) => {
+                Some(SidecarError::Client(LightClientError::SyncPanicked(text)))
+            }
+            _ => None,
+        },
+        Err(err) => Some(SidecarError::SyncMode(err)),
+    };
 
     if client.sync_mode() != SyncMode::NotRunning {
         client.wait_for_sync().await;
     }
 
-    client.shutdown_save_task().await?;
-    client.flush().await?;
-    Ok(())
+    let save_res = client.shutdown_save_task().await;
+    let flush_res = client.flush().await;
+    let persistence_err = match (save_res, flush_res) {
+        (Ok(_), Ok(())) => None,
+        (Err(e), Ok(())) => Some(std::io::Error::new(
+            e.kind(),
+            format!("save task failed: {e}"),
+        )),
+        (Ok(_), Err(e)) => Some(std::io::Error::new(
+            e.kind(),
+            format!("wallet flush failed: {e}"),
+        )),
+        (Err(se), Err(fe)) => Some(std::io::Error::new(
+            fe.kind(),
+            format!("save task failed: {se}; wallet flush failed: {fe}"),
+        )),
+    };
+
+    match (sync_err, persistence_err) {
+        (None, None) => Ok(()),
+        (Some(sync_error), None) => Err(sync_error),
+        (None, Some(persistence_error)) => Err(SidecarError::Io(persistence_error)),
+        (Some(sync_error), Some(persistence_error)) => {
+            Err(SidecarError::ShutdownSyncAndPersistence {
+                sync_error: Box::new(sync_error),
+                persistence_error,
+            })
+        }
+    }
 }

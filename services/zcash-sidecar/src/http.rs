@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
@@ -11,7 +13,39 @@ use axum::routing::{get, post};
 use serde::Serialize;
 
 use crate::error::sanitize_error_message;
-use crate::service::{SidecarService, VerifyTransferRequest};
+use crate::secrets::SidecarServiceConfig;
+use crate::service::{
+    HealthResponse, ServiceApiError, SidecarService, VerifyTransferRequest, VerifyTransferResponse,
+};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Backend abstraction exercised by the Axum HTTP layer (`/v1/health` and `/v1/verify-transfer`).
+pub trait SidecarHttpBackend: Send + Sync + 'static {
+    fn config(&self) -> &SidecarServiceConfig;
+    fn health_snapshot(&self) -> BoxFuture<'_, HealthResponse>;
+    fn verify_transfer(
+        &self,
+        req: VerifyTransferRequest,
+    ) -> BoxFuture<'_, Result<VerifyTransferResponse, ServiceApiError>>;
+}
+
+impl SidecarHttpBackend for SidecarService {
+    fn config(&self) -> &SidecarServiceConfig {
+        SidecarService::config(self)
+    }
+
+    fn health_snapshot(&self) -> BoxFuture<'_, HealthResponse> {
+        Box::pin(SidecarService::health_snapshot(self))
+    }
+
+    fn verify_transfer(
+        &self,
+        req: VerifyTransferRequest,
+    ) -> BoxFuture<'_, Result<VerifyTransferResponse, ServiceApiError>> {
+        Box::pin(SidecarService::verify_transfer(self, req))
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct SanitizedHttpError {
@@ -21,14 +55,19 @@ struct SanitizedHttpError {
 
 #[derive(Clone)]
 pub struct HttpAppState {
-    pub service: Arc<SidecarService>,
+    pub backend: Arc<dyn SidecarHttpBackend>,
 }
 
 /// Builds the authenticated Axum router exposing `/v1/health` and `/v1/verify-transfer`
 /// matching `packages/cloakpay-express/src/sidecar-client.mjs`.
 pub fn build_router(service: Arc<SidecarService>) -> Router {
-    let max_req_bytes = service.config().max_request_bytes;
-    let state = HttpAppState { service };
+    build_router_with_backend(service)
+}
+
+/// Builds the authenticated Axum router for any [`SidecarHttpBackend`] implementation.
+pub fn build_router_with_backend(backend: Arc<dyn SidecarHttpBackend>) -> Router {
+    let max_req_bytes = backend.config().max_request_bytes;
+    let state = HttpAppState { backend };
 
     Router::new()
         .route("/v1/health", get(handle_health))
@@ -95,7 +134,7 @@ fn authenticate(headers: &HeaderMap, state: &HttpAppState) -> Result<(), Respons
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if state
-        .service
+        .backend
         .config()
         .bearer_token
         .verify_authorization_header(raw_auth)
@@ -115,10 +154,10 @@ async fn handle_health(State(state): State<HttpAppState>, headers: HeaderMap) ->
         return resp;
     }
 
-    let timeout = state.service.config().request_timeout;
-    let max_resp = state.service.config().max_response_bytes;
+    let timeout = state.backend.config().request_timeout;
+    let max_resp = state.backend.config().max_response_bytes;
 
-    match tokio::time::timeout(timeout, state.service.health_snapshot()).await {
+    match tokio::time::timeout(timeout, state.backend.health_snapshot()).await {
         Ok(snapshot) => json_response_bounded(StatusCode::OK, &snapshot, max_resp),
         Err(_) => sanitized_error_response(
             StatusCode::GATEWAY_TIMEOUT,
@@ -137,7 +176,7 @@ async fn handle_verify_transfer(
         return resp;
     }
 
-    let max_req = state.service.config().max_request_bytes;
+    let max_req = state.backend.config().max_request_bytes;
     if body.len() > max_req {
         return sanitized_error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -181,14 +220,14 @@ async fn handle_verify_transfer(
         }
     };
 
-    let timeout = state.service.config().request_timeout;
-    let max_resp = state.service.config().max_response_bytes;
+    let timeout = state.backend.config().request_timeout;
+    let max_resp = state.backend.config().max_response_bytes;
     let secrets = [
-        state.service.config().ufvk.expose(),
-        state.service.config().bearer_token.expose(),
+        state.backend.config().ufvk.expose(),
+        state.backend.config().bearer_token.expose(),
     ];
 
-    match tokio::time::timeout(timeout, state.service.verify_transfer(req)).await {
+    match tokio::time::timeout(timeout, state.backend.verify_transfer(req)).await {
         Ok(Ok(verified)) => json_response_bounded(StatusCode::OK, &verified, max_resp),
         Ok(Err(api_err)) => sanitized_error_response(
             api_err.status,

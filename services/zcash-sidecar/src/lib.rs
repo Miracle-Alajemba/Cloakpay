@@ -7,7 +7,7 @@ pub mod secrets;
 pub mod service;
 pub mod wallet;
 
-pub use error::{SidecarError, sanitize_error_message};
+pub use error::{SidecarError, format_error_chain, sanitize_error_message};
 pub use lock::{WALLET_LOCK_FILENAME, WalletDirLock};
 pub use secrets::{
     BearerTokenSecret, DEFAULT_MAINNET_MIN_CONFIRMATIONS, DEFAULT_MAX_REQUEST_BYTES,
