@@ -1,13 +1,13 @@
 # CloakPay 🛡️⚡
 
-**Per-request API monetization powered by shielded Zcash (Testnet & Mainnet).**
+**Per-request API monetization powered by shielded Zcash (Orchard / ZIP-321).**
 
 > "Pay for one API request—not a subscription."
 > CloakPay lets API providers monetize individual HTTP endpoints using shielded Zcash Orchard micropayments. Callers pay directly from any ZIP-321 compatible shielded wallet, and access unlocks once the payment is verified on-chain—without accounts, API keys, passwords, or persistent browser wallet connections.
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-cloakpay--402.vercel.app-10b981?style=for-the-badge&logo=vercel)](https://cloakpay-402.vercel.app/)
 [![npm](https://img.shields.io/badge/npm-%40cloakpay%2Fexpress%200.1.0-cb3837?style=for-the-badge&logo=npm)](https://www.npmjs.com/package/@cloakpay/express)
-[![Zcash Network](https://img.shields.io/badge/Network-Zcash%20Testnet%20%26%20Mainnet-f4b728?style=for-the-badge&logo=zcash)](https://z.cash)
+[![Zcash Network](https://img.shields.io/badge/Network-Zcash%20Mainnet%20%26%20Testnet-f4b728?style=for-the-badge&logo=zcash)](https://z.cash)
 [![Standards](https://img.shields.io/badge/Standards-RFC%209110%20%7C%20ZIP--321-blue?style=for-the-badge)](https://zips.z.cash/zip-0321)
 
 ---
@@ -15,7 +15,7 @@
 ## 🌐 Deployments, Package & Repository
 
 - **Production Frontend Demo:** [https://cloakpay-402.vercel.app/](https://cloakpay-402.vercel.app/)
-- **GitHub Repository (`testnet` branch):** [https://github.com/Miracle-Alajemba/Cloakpay/tree/testnet](https://github.com/Miracle-Alajemba/Cloakpay/tree/testnet)
+- **GitHub Repository:** [https://github.com/Miracle-Alajemba/Cloakpay](https://github.com/Miracle-Alajemba/Cloakpay)
 - **npm Middleware Package:** [`@cloakpay/express` (`0.1.0`)](https://www.npmjs.com/package/@cloakpay/express)
 
 > **Architecture & Verification Scope Notice:**
@@ -166,7 +166,7 @@ app.listen(3000);
 
 ### 1. Clone & Install
 ```bash
-git clone -b testnet git@github.com:Miracle-Alajemba/Cloakpay.git
+git clone git@github.com:Miracle-Alajemba/Cloakpay.git
 cd Cloakpay
 npm install
 ```
@@ -177,8 +177,8 @@ cp .env.example .env
 ```
 Key environment variables:
 - `PORT=3001` / `HOST=127.0.0.1`
-- `ZCASH_NETWORK=testnet` (or `mainnet`)
-- `ZCASH_MERCHANT_ADDRESS=utest1...` (or `u1...` on Mainnet)
+- `ZCASH_NETWORK=mainnet` (or `testnet`)
+- `ZCASH_MERCHANT_ADDRESS=u1...` (or `utest1...` on Testnet)
 - `ZCASH_SCANNER_URL=http://127.0.0.1:8099` and `ZCASH_SCANNER_TOKEN=<bearer-token>` (when connecting to `cloakpay-zcash-sidecar`)
 - `TURSO_DATABASE_URL=libsql://...` and `TURSO_AUTH_TOKEN=<token>` (required on Mainnet)
 
